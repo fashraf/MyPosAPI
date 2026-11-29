@@ -817,9 +817,10 @@ public static class AynEndpoints
         {
             await using var conn = await db.OpenAsync(ct);
             var url = (await Rows(db, conn, f => f.Query("core.company").Select("logo_url").OrderBy("company_id").Limit(1), ct)).FirstOrDefault()?["logo_url"] as string;
-            return PosApi.Features.Access.BusinessEndpoints.LogoResult(url);
+            /* No logo is normal, not an error: 204 so the console stays clean. */
+            return string.IsNullOrEmpty(url) ? Results.NoContent() : PosApi.Features.Access.BusinessEndpoints.LogoResult(url);
         }
-        catch { return Results.NotFound(); }
+        catch { return Results.NoContent(); }
         finally { TenantContext.Current = null; }
     }
 
