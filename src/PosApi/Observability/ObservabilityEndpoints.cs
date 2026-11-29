@@ -250,13 +250,13 @@ public static partial class ObservabilityEndpoints
     {
         await using var c = await control.OpenAsync(ct);
         var names = await Names(control, c, ct);
-        var q = control.Query(c).Query("control.error_log").Where("last_at_utc", ">=", DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 30, 1, 365)))
+        var q = control.Query(c).Query("control.error_log").WhereNotNull("tenant_id").Where("app", "<>", "ayn").Where("last_at_utc", ">=", DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 30, 1, 365)))
             .OrderByDesc("last_at_utc").Limit(500);
         if (!string.IsNullOrWhiteSpace(source)) q = q.Where("source", source);
         if (clientId is not null) q = q.Where("tenant_id", clientId);
         if (resolved is not null) q = q.Where("resolved", resolved.Value);
         var rows = (await q.GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToList();
-        var counts = (await control.Query(c).Query("control.error_log").Where("resolved", false).Select("source").SelectRaw("COUNT(*) AS n").GroupBy("source")
+        var counts = (await control.Query(c).Query("control.error_log").WhereNotNull("tenant_id").Where("app", "<>", "ayn").Where("resolved", false).Select("source").SelectRaw("COUNT(*) AS n").GroupBy("source")
             .GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToDictionary(r => (string)r["source"]!, r => Convert.ToInt32(r["n"]));
         return Results.Ok(new
         {
@@ -285,7 +285,7 @@ public static partial class ObservabilityEndpoints
     {
         await using var c = await control.OpenAsync(ct);
         var names = await Names(control, c, ct);
-        var q = control.Query(c).Query("control.ui_event").OrderByDesc("event_id").Limit(Math.Clamp(take ?? 300, 1, 2000));
+        var q = control.Query(c).Query("control.ui_event").Where("app", "<>", "ayn").OrderByDesc("event_id").Limit(Math.Clamp(take ?? 300, 1, 2000));
         if (!string.IsNullOrWhiteSpace(app)) q = q.Where("app", app);
         if (!string.IsNullOrWhiteSpace(kind)) q = q.Where("kind", kind);
         var rows = (await q.GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>();
