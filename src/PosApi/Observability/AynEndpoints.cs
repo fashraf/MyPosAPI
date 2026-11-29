@@ -21,7 +21,8 @@ namespace PosApi.Observability;
 public static class AynEndpoints
 {
     public sealed record UserStatusBody(bool Active, string? Reason);
-    public sealed record AdminBody(string Username, string Name, string Email, string? Role);
+    public sealed record AdminBody(string Username, string Name, string Email, string? Role, string? ExpiresOn, string? Mobile);
+    public sealed record AdminExpiryBody(string? ExpiresOn);
     public sealed record PaymentBody(long ClientId, long AmountH, string? Method, string? Reference, string? Period, string? Note, string? PaidOn);
 
     public static void MapAynEndpoints(this IEndpointRouteBuilder app)
@@ -63,6 +64,15 @@ public static class AynEndpoints
         g.MapGet("/admins", AdminsAsync);
         g.MapPost("/admins", CreateAdminAsync);
         g.MapPost("/admins/{adminId:long}/status", AdminStatusAsync);
+        g.MapPost("/admins/{adminId:long}/expiry", AdminExpiryAsync);
+        g.MapGet("/emails/check", async (string? email, ControlStore c, IDb db, CancellationToken ct) =>
+        {
+            var hit = await EmailInUseAsync(c, db, email, ct);
+            return Results.Ok(new { email, inUse = hit is not null, where = hit });
+        });
+        g.MapGet("/clients/{id:long}/logo", ClientLogoAsync);
+        g.MapGet("/checkup", CheckupAsync);
+        g.MapGet("/calendar", CalendarAsync);
     }
 
     private static string Id(long v) => v.ToString(CultureInfo.InvariantCulture);
@@ -662,6 +672,8 @@ public static class AynEndpoints
             names = await Rows(db, conn, f => f.Query("core.app_user").Select("username", "email", "phone", "name_en"), ct),
             failures = (await Rows(db, conn, f => f.Query("audit.request_timing").Where("occurred_at_utc", ">=", hourAgo).Where("status_code", ">=", 500).SelectRaw("COUNT(*) AS n"), ct)).First(),
             open = (await Rows(db, conn, f => f.Query("sales.restaurant_session").WhereNull("closed_at_utc").SelectRaw("COUNT(*) AS n"), ct)).First(),
+            session = (await Rows(db, conn, f => f.Query("sales.restaurant_session").WhereNull("closed_at_utc").Select("opened_at_utc", "opened_by", "session_no").OrderByDesc("opened_at_utc").Limit(1), ct)).FirstOrDefault(),
+            firstOrder = (await Rows(db, conn, f => f.Query("sales.sale").Where("sold_at_utc", ">=", today).Where("status", "<>", "voided").Select("sold_at_utc").OrderBy("sold_at_utc").Limit(1), ct)).FirstOrDefault(),
         }, ct);
         await using var c = await control.OpenAsync(ct);
         var openErrors = await control.Query(c).Query("control.error_log").Where("resolved", false).Where("last_at_utc", ">=", hourAgo).CountAsync<int>(cancellationToken: ct);
@@ -696,6 +708,12 @@ public static class AynEndpoints
                 id = Id(x.Client.Id), name = x.Client.Name, ordersToday = L(x.Value.today["n"]), salesTodayH = L(x.Value.today["h"]),
                 signedInToday = x.Value.logins.Where(l => (bool)l["succeeded"]!).Select(l => l["identifier"]).Distinct().Count(),
                 openSessions = L(x.Value.open["n"]), serverErrorsLastHour = L(x.Value.failures["n"]),
+                sessionOpenedAt = x.Value.session is null ? null : Dt(x.Value.session["opened_at_utc"]), sessionOpenedBy = x.Value.session?["opened_by"] as string,
+                sessionNo = x.Value.session is null ? (long?)null : L(x.Value.session["session_no"]),
+                firstOrderAt = x.Value.firstOrder is null ? null : Dt(x.Value.firstOrder["sold_at_utc"]),
+                signedIn = x.Value.logins.Where(l => (bool)l["succeeded"]!).GroupBy(l => l["identifier"] as string ?? "?")
+                    .Select(g => new { name = Name(x.Value.names, g.Key == "?" ? null : g.Key), times = g.Count(), last = g.Max(l => Dt(l["attempted_at_utc"])) }).OrderByDescending(v => v.last).ToList(),
+                failedSignIns = x.Value.logins.Count(l => !(bool)l["succeeded"]!),
                 lastOrderAt = x.Value.lastOrder is null ? null : Dt(x.Value.lastOrder["sold_at_utc"]),
                 active = L(x.Value.today["n"]) > 0 || x.Value.logins.Any(l => (bool)l["succeeded"]!),
             }).OrderByDescending(x => x.ordersToday).ToList(),
@@ -715,24 +733,32 @@ public static class AynEndpoints
         {
             id = Id(L(a["admin_id"])), name = (string)a["name"]!, email = (string)a["email"]!, username = a["username"] as string, role = (a["role"] as string) ?? "Super admin",
             active = (bool)(a["is_active"] ?? true), mustChangePassword = (bool)(a["must_change_password"] ?? false), createdAt = Dt(a["created_at_utc"]),
+            expiresOn = a.TryGetValue("expires_on", out var ex) && ex is DateTime e ? e.ToString("yyyy-MM-dd") : null,
+            expired = a.TryGetValue("expires_on", out var ex2) && ex2 is DateTime e2 && e2.Date < DateTime.UtcNow.Date,
             lastActionAt = lastSeen.GetValueOrDefault(((string)a["email"]!).ToLowerInvariant()),
         }));
     }
 
-    private static async Task<IResult> CreateAdminAsync(AdminBody body, ControlStore control, IPasswordHasher hasher, ICurrentUser user, HttpContext http, CancellationToken ct)
+    private static async Task<IResult> CreateAdminAsync(AdminBody body, ControlStore control, IDb db, IPasswordHasher hasher, ICurrentUser user, HttpContext http, CancellationToken ct)
     {
         var username = (body.Username ?? "").Trim().ToLowerInvariant();
         var email = (body.Email ?? "").Trim().ToLowerInvariant();
         if (username.Length < 3 || !email.Contains('@') || string.IsNullOrWhiteSpace(body.Name)) return Fail(422, "missing", "Name, a username (3+ characters) and an email are required.");
         await using var c = await control.OpenAsync(ct);
         var q = control.Query(c);
-        if (await q.Query("control.admin_user").Where("email", email).OrWhere("username", username).ExistsAsync(cancellationToken: ct)) return Fail(409, "exists", "An administrator with that username or email already exists.");
+        if (await q.Query("control.admin_user").Where("username", username).ExistsAsync(cancellationToken: ct)) return Fail(409, "exists", "That username is already taken.");
+        /* Rule: an email address is used once on the whole platform. */
+        var used = await EmailInUseAsync(control, db, email, ct);
+        if (used is not null) return Fail(409, "email_in_use", $"{email} is already used by {used}. Every email must be unique across Ayn and all clients.");
+        DateTime? expires = DateTime.TryParse(body.ExpiresOn, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var exd) ? exd.Date : null;
+        if (expires is not null && expires < DateTime.UtcNow.Date) return Fail(422, "expiry_past", "The end date is in the past.");
         var password = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(9)).Replace('/', 'x').Replace('+', 'y');
         var (hash, salt) = hasher.Hash(password);
         await q.Query("control.admin_user").InsertAsync(new Dictionary<string, object?>
         {
             ["email"] = email, ["username"] = username, ["name"] = body.Name.Trim(), ["role"] = string.IsNullOrWhiteSpace(body.Role) ? "Super admin" : body.Role.Trim(),
             ["password_hash"] = hash, ["password_salt"] = salt, ["must_change_password"] = true, ["is_active"] = true, ["created_at_utc"] = DateTime.UtcNow,
+            ["expires_on"] = expires,
         }, cancellationToken: ct);
         var audit = await ConsoleEndpoints.Record(control, null, "admin.create", $"Created administrator {username}", null, email, null, user, http, ct);
         return Results.Ok(new { ok = true, username, temporaryPassword = password, audit });
@@ -749,6 +775,142 @@ public static class AynEndpoints
         await q.Query("control.admin_user").Where("admin_id", adminId).UpdateAsync(new Dictionary<string, object?> { ["is_active"] = body.Active }, cancellationToken: ct);
         var audit = await ConsoleEndpoints.Record(control, null, body.Active ? "admin.activate" : "admin.deactivate", $"{(body.Active ? "Activated" : "Deactivated")} administrator {row["username"] ?? row["email"]}", null, null, body.Reason, user, http, ct);
         return Results.Ok(new { ok = true, audit });
+    }
+
+    private static async Task<IResult> AdminExpiryAsync(long adminId, AdminExpiryBody body, ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct)
+    {
+        DateTime? expires = DateTime.TryParse(body.ExpiresOn, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var d) ? d.Date : null;
+        await using var c = await control.OpenAsync(ct);
+        var n = await control.Query(c).Query("control.admin_user").Where("admin_id", adminId).UpdateAsync(new Dictionary<string, object?> { ["expires_on"] = expires }, cancellationToken: ct);
+        if (n == 0) return Fail(404, "not_found", "That administrator does not exist.");
+        var audit = await ConsoleEndpoints.Record(control, null, "admin.expiry", "Changed administrator end date", null, expires?.ToString("dd.MM.yyyy") ?? "no end date", null, user, http, ct);
+        return Results.Ok(new { ok = true, audit });
+    }
+
+    /// <summary>
+    /// Rule: an email is used once on the whole platform. Returns who uses it (an Ayn administrator, or a person at a
+    /// client), or null when it is free. Checks the control database and every client database.
+    /// </summary>
+    internal static async Task<string?> EmailInUseAsync(ControlStore control, IDb db, string? email, CancellationToken ct, long? exceptTenant = null)
+    {
+        var e = (email ?? "").Trim().ToLowerInvariant();
+        if (e.Length == 0) return null;
+        await using (var c = await control.OpenAsync(ct))
+        {
+            var admin = (await control.Query(c).Query("control.admin_user").WhereRaw("LOWER(email) = ?", e).Select("name").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+            if (admin is not null) return $"Ayn administrator {admin["name"]}";
+        }
+        var clients = (await ClientsAsync(control, null, ct)).Where(cl => cl.Id != exceptTenant).ToList();
+        var (ok, _) = await EachAsync(db, clients, (cl, conn) => Rows(db, conn, f => f.Query("core.app_user").WhereRaw("LOWER(email) = ?", e).Select("name_en").Limit(1), ct), ct);
+        var hit = ok.FirstOrDefault(x => x.Value.Count > 0);
+        return hit.Client is null ? null : $"{hit.Value[0]["name_en"]} at {hit.Client.Name}";
+    }
+
+    /* ══════════════════════════════════════ client logo ══ */
+
+    private static async Task<IResult> ClientLogoAsync(long id, ControlStore control, IDb db, CancellationToken ct)
+    {
+        var client = (await ClientsAsync(control, id, ct)).FirstOrDefault();
+        if (client is null) return Results.NotFound();
+        TenantContext.Current = client.Tenant;
+        try
+        {
+            await using var conn = await db.OpenAsync(ct);
+            var url = (await Rows(db, conn, f => f.Query("core.company").Select("logo_url").OrderBy("company_id").Limit(1), ct)).FirstOrDefault()?["logo_url"] as string;
+            return PosApi.Features.Access.BusinessEndpoints.LogoResult(url);
+        }
+        catch { return Results.NotFound(); }
+        finally { TenantContext.Current = null; }
+    }
+
+    /* ══════════════════════════════════════ check-up: is anything wrong? ══ */
+
+    private static async Task<IResult> CheckupAsync(ControlStore control, IDb db, ServerSampler sampler, CancellationToken ct)
+    {
+        var checks = new List<object>();
+        void Add(string area, string name, string status, string detail, string? fix = null, string? to = null) => checks.Add(new { area, name, status, detail, fix, to });
+        var load = await sampler.ReadAsync(ct);
+        Add("Server", "CPU", load.CpuPct >= 90 ? "fail" : load.CpuPct >= 70 ? "warn" : "pass", $"{load.CpuPct}% used by the API", "Find the slow requests on API performance.", "/superadmin/audit/api");
+        Add("Server", "Memory", load.MemoryPct >= 90 ? "fail" : load.MemoryPct >= 75 ? "warn" : "pass", $"{load.MemoryPct}% of the server's memory in use");
+        Add("Server", "Disk space", load.DiskFreePct <= 8 ? "fail" : load.DiskFreePct <= 15 ? "warn" : "pass", $"{load.DiskFreePct}% free", "Delete old backups and logs in C:\\Project\\POS, or add disk space.", "/superadmin/platform/usage");
+        Add("Server", "Database connections", load.DbConnections >= 85 ? "fail" : load.DbConnections >= 60 ? "warn" : load.DbConnections < 0 ? "warn" : "pass", load.DbConnections < 0 ? "Could not be read" : $"{load.DbConnections} open");
+        var latest = PosApi.Data.Migrations.SchemaMigrator.LatestClientVersion();
+        await using var c = await control.OpenAsync(ct);
+        var tenants = (await control.Query(c).Query("control.tenant").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToList();
+        var clients = await ClientsAsync(control, null, ct);
+        var (ok, failed) = await EachAsync(db, clients, async (cl, conn) => new
+        {
+            fails = (await Rows(db, conn, f => f.Query("audit.request_timing").Where("occurred_at_utc", ">=", DateTime.UtcNow.AddHours(-24)).Where("status_code", ">=", 500).SelectRaw("COUNT(*) AS n"), ct)).First(),
+            slow = (await Rows(db, conn, f => f.Query("audit.query_timing").Where("occurred_at_utc", ">=", DateTime.UtcNow.AddHours(-24)).Where("duration_ms", ">=", 1000).SelectRaw("COUNT(*) AS n"), ct)).First(),
+            zatca = (await Rows(db, conn, f => f.Query("core.zatca_setup").Select("status", "last_error"), ct)).FirstOrDefault(),
+            openLong = (await Rows(db, conn, f => f.Query("sales.restaurant_session").WhereNull("closed_at_utc").Where("opened_at_utc", "<", DateTime.UtcNow.AddHours(-20)).SelectRaw("COUNT(*) AS n"), ct)).First(),
+        }, ct);
+        foreach (var f in failed) Add("Databases", $"{((dynamic)f).client}: database", "fail", $"Cannot be reached: {((dynamic)f).error}", "Check the database server and the client's database details.", $"/superadmin/clients/{((dynamic)f).clientId}");
+        foreach (var x in ok)
+        {
+            var t = tenants.First(r => L(r["tenant_id"]) == x.Client.Id);
+            var behind = t["schema_version"] is null || L(t["schema_version"]) < latest;
+            Add("Databases", $"{x.Client.Name}: version", behind ? "warn" : "pass", behind ? $"Database v{t["schema_version"] ?? "—"}, latest is v{latest}" : $"Up to date (v{latest})", behind ? "Open the client and press Update database, or redeploy the API." : null, $"/superadmin/clients/{x.Client.Id}");
+            var fails = L(x.Value.fails["n"]);
+            Add("APIs", $"{x.Client.Name}: server errors (24 h)", fails > 20 ? "fail" : fails > 0 ? "warn" : "pass", $"{fails} failed with a server error", fails > 0 ? "See what failed and why." : null, "/superadmin/audit/failures");
+            var slow = L(x.Value.slow["n"]);
+            Add("APIs", $"{x.Client.Name}: very slow queries (24 h)", slow > 10 ? "fail" : slow > 0 ? "warn" : "pass", $"{slow} queries took over a second", slow > 0 ? "Open SQL performance for the statements." : null, "/superadmin/audit/sql");
+            var z = x.Value.zatca;
+            var zs = z?["status"] as string;
+            Add("ZATCA", $"{x.Client.Name}: e-invoicing", z?["last_error"] is string ? "fail" : zs == "live" ? "pass" : "warn",
+                z?["last_error"] as string ?? (zs == "live" ? "Live with ZATCA" : zs is null ? "Not started" : $"In progress ({zs})"), zs == "live" ? null : "Finish the setup on ZATCA phase 2.", "/superadmin/zatca");
+            var longOpen = L(x.Value.openLong["n"]);
+            if (longOpen > 0) Add("Operations", $"{x.Client.Name}: session left open", "warn", $"{longOpen} session(s) open for more than 20 hours", "Ask the client to close the day.", "/superadmin/sessions");
+            var ends = Dt(t["subscription_ends"]);
+            if (ends is not null && ends < DateTime.UtcNow.AddDays(14))
+                Add("Subscriptions", $"{x.Client.Name}: subscription", ends < DateTime.UtcNow ? "fail" : "warn", ends < DateTime.UtcNow ? $"Ended {ends:dd.MM.yyyy}" : $"Ends {ends:dd.MM.yyyy}", "Renew it on the client's Subscription tab.", $"/superadmin/clients/{x.Client.Id}");
+        }
+        var openErrors = await control.Query(c).Query("control.error_log").Where("resolved", false).CountAsync<int>(cancellationToken: ct);
+        Add("Errors", "Open errors", openErrors > 20 ? "fail" : openErrors > 0 ? "warn" : "pass", $"{openErrors} not yet resolved", openErrors > 0 ? "Look through the Errors page and mark fixed ones as resolved." : null, "/superadmin/errors");
+        var expiring = (await control.Query(c).Query("control.admin_user").Where("is_active", true).WhereNotNull("expires_on").Where("expires_on", "<", DateTime.UtcNow.Date.AddDays(7)).Select("name", "expires_on").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToList();
+        foreach (var a in expiring) Add("Administrators", $"{a["name"]}: account end date", "warn", $"Ends {a["expires_on"]:dd.MM.yyyy}", "Extend it under Administrators if they still need access.", "/superadmin/settings");
+        var list = checks.Cast<dynamic>().ToList();
+        return Results.Ok(new
+        {
+            at = DateTime.UtcNow, version = PosApi.Common.AppVersion.Number,
+            totals = new { pass = list.Count(x => x.status == "pass"), warn = list.Count(x => x.status == "warn"), fail = list.Count(x => x.status == "fail") },
+            checks,
+        });
+    }
+
+    /* ══════════════════════════════════════ calendar: one cell per day ══ */
+
+    private static async Task<IResult> CalendarAsync(ControlStore control, IDb db, string? month, long? clientId, CancellationToken ct)
+    {
+        var first = DateTime.TryParseExact((month ?? "") + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var m)
+            ? m : new DateTime(DateTime.UtcNow.Year, DateTime.UtcNow.Month, 1, 0, 0, 0, DateTimeKind.Utc);
+        var next = first.AddMonths(1);
+        var (ok, failed) = await EachAsync(db, await ClientsAsync(control, clientId, ct), async (cl, conn) => new
+        {
+            sales = await Rows(db, conn, f => f.Query("sales.sale").Where("sold_at_utc", ">=", first).Where("sold_at_utc", "<", next).Select("sold_at_utc", "status", "total_h").Limit(200000), ct),
+            logins = await LoginRows(db, conn, first, 100000, ct),
+            fails = await Rows(db, conn, f => f.Query("audit.request_timing").Where("occurred_at_utc", ">=", first).Where("occurred_at_utc", "<", next).Where("status_code", ">=", 500).Select("occurred_at_utc").Limit(100000), ct),
+        }, ct);
+        await using var c = await control.OpenAsync(ct);
+        var errors = (await control.Query(c).Query("control.error_log").Where("first_at_utc", ">=", first).Where("first_at_utc", "<", next).Select("tenant_id", "first_at_utc").GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>().Where(e => clientId is null || L(e["tenant_id"]) == clientId).ToList();
+        /* Days are Saudi days (UTC+3), the way clients see them. */
+        static DateTime Day(object? at) => (Dt(at) ?? DateTime.MinValue).AddHours(3).Date;
+        var days = Enumerable.Range(0, (next - first).Days).Select(i => first.AddDays(i)).Select(d =>
+        {
+            var sales = ok.SelectMany(x => x.Value.sales).Where(s => Day(s["sold_at_utc"]) == d).ToList();
+            return new
+            {
+                date = d.ToString("yyyy-MM-dd"),
+                orders = sales.Count(s => (string)s["status"]! != "voided"), salesH = sales.Where(s => (string)s["status"]! != "voided").Sum(s => L(s["total_h"])),
+                voids = sales.Count(s => (string)s["status"]! == "voided"),
+                logins = ok.SelectMany(x => x.Value.logins).Count(l => (bool)l["succeeded"]! && Day(l["attempted_at_utc"]) == d),
+                failedLogins = ok.SelectMany(x => x.Value.logins).Count(l => !(bool)l["succeeded"]! && Day(l["attempted_at_utc"]) == d),
+                apiFailures = ok.SelectMany(x => x.Value.fails).Count(f => Day(f["occurred_at_utc"]) == d),
+                errors = errors.Count(e => Day(e["first_at_utc"]) == d),
+            };
+        }).ToList();
+        return Results.Ok(new { month = first.ToString("yyyy-MM"), days, unreachable = failed });
     }
 
     /* ══════════════════════════════════════ search across everything ══ */

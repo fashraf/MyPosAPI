@@ -180,3 +180,17 @@ $envXml
 </configuration>
 "@ | Set-Content -Encoding UTF8 (Join-Path $Folder 'web.config')
 }
+
+
+# Keep a site warm: the app pool starts with Windows, never idles out, and the site preloads, so the first person of
+# the day does not wait for the API to start (Ayn's slow first sign-in).
+function Set-AlwaysOn([string]$Pool, [string]$Site) {
+  try {
+    if (Test-Path "IIS:\AppPools\$Pool") {
+      Set-ItemProperty "IIS:\AppPools\$Pool" -Name startMode -Value AlwaysRunning
+      Set-ItemProperty "IIS:\AppPools\$Pool" -Name processModel.idleTimeout -Value ([TimeSpan]::Zero)
+      Set-ItemProperty "IIS:\AppPools\$Pool" -Name recycling.periodicRestart.time -Value ([TimeSpan]::Zero)
+    }
+    if ($Site -and (Get-Website -Name $Site)) { Set-ItemProperty "IIS:\Sites\$Site" -Name applicationDefaults.preloadEnabled -Value $true }
+  } catch { Write-Host "   (could not set always-on for $Pool: $($_.Exception.Message))" }
+}

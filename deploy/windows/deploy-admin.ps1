@@ -15,6 +15,7 @@ Expand-Archive -Path $Zip -DestinationPath $rel -Force
 Write-WebConfig $c $rel
 $prev = (Get-Website -Name $site).physicalPath
 Set-ItemProperty "IIS:\Sites\$site" -Name physicalPath -Value $rel
+Set-AlwaysOn $site $site
 Log "POSSA $Env -> $Tag (was $prev)"
 $ok = $false
 foreach ($i in 1..10) {

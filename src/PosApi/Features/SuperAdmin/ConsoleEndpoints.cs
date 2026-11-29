@@ -494,6 +494,9 @@ public static class ConsoleEndpoints
         var dbBody = new SuperAdminEndpoints.DbBody(D("host"), int.TryParse(D("port"), out var port) ? port : 5432, D("database"), D("user"), D("password"));
         if (string.IsNullOrWhiteSpace(name)) return Error(422, "name_required", "A company name is required.", "اسم الشركة مطلوب.");
         if (string.IsNullOrWhiteSpace(S("adminEmail"))) return Error(422, "admin_required", "The admin needs an email.", "بريد المسؤول مطلوب.");
+        /* Rule: an email address is used once on the whole platform. */
+        var emailUsed = await PosApi.Observability.AynEndpoints.EmailInUseAsync(control, db, S("adminEmail"), ct);
+        if (emailUsed is not null) return Error(409, "email_in_use", $"{S("adminEmail")} is already used by {emailUsed}. Every email must be unique across Ayn and all clients.", "هذا البريد مستخدم مسبقًا.");
 
         /* 1. The client row (validates slug and tests the database). */
         var plan = S("plan") is { Length: > 0 } p ? p : "Basic";

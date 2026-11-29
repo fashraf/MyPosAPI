@@ -64,6 +64,8 @@ public static partial class SuperAdminEndpoints
         var who = (body.Identifier ?? body.Username ?? body.Email ?? body.Mobile ?? "").Trim().ToLowerInvariant();
         var row = (await control.Query(c).Query("control.admin_user").Where(w => w.Where("email", who).OrWhere("username", who))
             .GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+        if (row is not null && row["expires_on"] is DateTime exp && exp.Date < DateTime.UtcNow.Date)
+            return Error(401, "account_expired", $"This administrator account ended on {exp:dd.MM.yyyy}. Ask another administrator to extend it.", "انتهت صلاحية حساب المسؤول.");
         if (row is null || !(bool)(row["is_active"] ?? true) || !hasher.Verify(body.Password ?? "", (string)row["password_hash"]!, (string)row["password_salt"]!))
             return Error(401, "bad_credentials", "That username or password is not correct.", "اسم المستخدم أو كلمة المرور غير صحيحة.");
         /* Second step: the code (fixed while no SMS/e-mail sender is connected, like the POS sign-in). */
