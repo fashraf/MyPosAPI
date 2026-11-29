@@ -34,6 +34,14 @@ public static class BusinessEndpoints
             return LogoResult(url);
         }).AllowAnonymous().WithTags("Business");
 
+        /* The business name for the sign-in screen (next to the logo), so no sign-in needed. Name only, nothing private. */
+        app.MapGet("/api/business/brand", async (IDb db, CancellationToken ct) =>
+        {
+            await using var conn = await db.OpenAsync(ct);
+            var (en, ar) = await PosApi.Tenancy.BusinessName.ReadAsync(db, conn, ct);
+            return Results.Ok(new { nameEn = en, nameAr = ar });
+        }).AllowAnonymous().WithTags("Business");
+
         app.MapPut("/api/business/logo", async (LogoBody body, IDb db, CancellationToken ct) =>
         {
             var url = body.DataUrl?.Trim();
