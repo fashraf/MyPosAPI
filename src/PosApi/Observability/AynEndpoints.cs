@@ -155,7 +155,7 @@ public static class AynEndpoints
                 .Select("status_code", "occurred_at_utc").Limit(100000), ct),
         }, ct);
         await using var c = await control.OpenAsync(ct);
-        var errorRows = (await control.Query(c).Query("control.error_log").Where("last_at_utc", ">=", since).Select("tenant_id", "first_at_utc", "occurrences").GetAsync(cancellationToken: ct))
+        var errorRows = (await control.Query(c).Query("control.error_log").WhereNotNull("tenant_id").Where("app", "<>", "ayn").Where("last_at_utc", ">=", since).Select("tenant_id", "first_at_utc", "occurrences").GetAsync(cancellationToken: ct))
             .Cast<IDictionary<string, object?>>().Where(e => clientId is null || L(e["tenant_id"]) == clientId).ToList();
 
         var events = new Dictionary<string, List<(DateTime At, long Value)>>
@@ -646,7 +646,7 @@ public static class AynEndpoints
         await using var c = await control.OpenAsync(ct);
         var names = (await control.Query(c).Query("control.tenant").Select("tenant_id", "name").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>()
             .ToDictionary(r => L(r["tenant_id"]), r => (string)r["name"]!);
-        var rows = (await control.Query(c).Query("control.error_log").Where("resolved", false).OrderByDesc("occurrences").Limit(300).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>();
+        var rows = (await control.Query(c).Query("control.error_log").WhereNotNull("tenant_id").Where("app", "<>", "ayn").Where("resolved", false).OrderByDesc("occurrences").Limit(300).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>();
         return Results.Ok(rows.Select(e => new
         {
             id = $"ERR-{L(e["error_id"])}", clientId = e["tenant_id"] is null ? null : Id(L(e["tenant_id"])),
@@ -676,7 +676,7 @@ public static class AynEndpoints
             firstOrder = (await Rows(db, conn, f => f.Query("sales.sale").Where("sold_at_utc", ">=", today).Where("status", "<>", "voided").Select("sold_at_utc").OrderBy("sold_at_utc").Limit(1), ct)).FirstOrDefault(),
         }, ct);
         await using var c = await control.OpenAsync(ct);
-        var openErrors = await control.Query(c).Query("control.error_log").Where("resolved", false).Where("last_at_utc", ">=", hourAgo).CountAsync<int>(cancellationToken: ct);
+        var openErrors = await control.Query(c).Query("control.error_log").WhereNotNull("tenant_id").Where("app", "<>", "ayn").Where("resolved", false).Where("last_at_utc", ">=", hourAgo).CountAsync<int>(cancellationToken: ct);
         string Name(IEnumerable<IDictionary<string, object?>> names, string? who) =>
             names.FirstOrDefault(n => who is not null && (Eq(n["username"], who) || Eq(n["email"], who) || Eq(n["phone"], who)))?["name_en"] as string ?? who ?? "Name not recorded";
         static bool Eq(object? a, string b) => a is string s && string.Equals(s, b, StringComparison.OrdinalIgnoreCase);
@@ -865,7 +865,7 @@ public static class AynEndpoints
             if (ends is not null && ends < DateTime.UtcNow.AddDays(14))
                 Add("Subscriptions", $"{x.Client.Name}: subscription", ends < DateTime.UtcNow ? "fail" : "warn", ends < DateTime.UtcNow ? $"Ended {ends:dd.MM.yyyy}" : $"Ends {ends:dd.MM.yyyy}", "Renew it on the client's Subscription tab.", $"/superadmin/clients/{x.Client.Id}");
         }
-        var openErrors = await control.Query(c).Query("control.error_log").Where("resolved", false).CountAsync<int>(cancellationToken: ct);
+        var openErrors = await control.Query(c).Query("control.error_log").WhereNotNull("tenant_id").Where("app", "<>", "ayn").Where("resolved", false).CountAsync<int>(cancellationToken: ct);
         Add("Errors", "Open errors", openErrors > 20 ? "fail" : openErrors > 0 ? "warn" : "pass", $"{openErrors} not yet resolved", openErrors > 0 ? "Look through the Errors page and mark fixed ones as resolved." : null, "/superadmin/errors");
         var expiring = (await control.Query(c).Query("control.admin_user").Where("is_active", true).WhereNotNull("expires_on").Where("expires_on", "<", DateTime.UtcNow.Date.AddDays(7)).Select("name", "expires_on").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToList();
         foreach (var a in expiring) Add("Administrators", $"{a["name"]}: account end date", "warn", $"Ends {a["expires_on"]:dd.MM.yyyy}", "Extend it under Administrators if they still need access.", "/superadmin/settings");
@@ -892,7 +892,7 @@ public static class AynEndpoints
             fails = await Rows(db, conn, f => f.Query("audit.request_timing").Where("occurred_at_utc", ">=", first).Where("occurred_at_utc", "<", next).Where("status_code", ">=", 500).Select("occurred_at_utc").Limit(100000), ct),
         }, ct);
         await using var c = await control.OpenAsync(ct);
-        var errors = (await control.Query(c).Query("control.error_log").Where("first_at_utc", ">=", first).Where("first_at_utc", "<", next).Select("tenant_id", "first_at_utc").GetAsync(cancellationToken: ct))
+        var errors = (await control.Query(c).Query("control.error_log").WhereNotNull("tenant_id").Where("app", "<>", "ayn").Where("first_at_utc", ">=", first).Where("first_at_utc", "<", next).Select("tenant_id", "first_at_utc").GetAsync(cancellationToken: ct))
             .Cast<IDictionary<string, object?>>().Where(e => clientId is null || L(e["tenant_id"]) == clientId).ToList();
         /* Days are Saudi days (UTC+3), the way clients see them. */
         static DateTime Day(object? at) => (Dt(at) ?? DateTime.MinValue).AddHours(3).Date;
@@ -960,7 +960,7 @@ public static class AynEndpoints
             });
 
         /* Bugs: open errors whose message, page or client matches. */
-        var errors = (await control.Query(c).Query("control.error_log").WhereLike("message", $"%{needle}%").OrWhereLike("url", $"%{needle}%")
+        var errors = (await control.Query(c).Query("control.error_log").WhereNotNull("tenant_id").Where("app", "<>", "ayn").Where(w => w.WhereLike("message", $"%{needle}%").OrWhereLike("url", $"%{needle}%"))
             .OrderByDesc("last_at_utc").Limit(6).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToList();
         if (errors.Count > 0)
             groups.Add(new
