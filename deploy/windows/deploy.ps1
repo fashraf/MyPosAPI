@@ -57,6 +57,7 @@ if ($App -eq 'web') {
 }
 
 Set-Current $c $App $Tag
+Set-AlwaysOn $pool $(if ($App -eq 'web') { $c.site } else { "$($c.site)-api" })
 if ($App -eq 'api') {
   # The web site forwards /api and /health to the API. Until the front end is deployed the first time its folder has no
   # such rules, so every check would answer 404 (v1.0.0 / v1.0.1 on production). Make sure they are there.

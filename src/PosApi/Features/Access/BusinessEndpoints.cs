@@ -1,3 +1,4 @@
+using PosApi.Auth;
 using PosApi.Data;
 using SqlKata.Execution;
 
@@ -9,8 +10,45 @@ namespace PosApi.Features.Access;
 /// </summary>
 public static class BusinessEndpoints
 {
+    public sealed record LogoBody(string? DataUrl);
+
+    /// <summary>A stored logo (data URL) as an image response; SVG is refused so a logo can never carry a script.</summary>
+    public static IResult LogoResult(string? url)
+    {
+        if (string.IsNullOrEmpty(url)) return Results.NotFound();
+        var m = System.Text.RegularExpressions.Regex.Match(url, @"^data:(image/(png|jpeg|webp));base64,(.+)$");
+        if (!m.Success) return Results.NotFound();
+        try { return Results.File(Convert.FromBase64String(m.Groups[3].Value), m.Groups[1].Value); }
+        catch (FormatException) { return Results.NotFound(); }
+    }
+
     public static void MapBusinessEndpoints(this IEndpointRouteBuilder app)
     {
+        /* The business logo: shown on the POS (sign-in screen included, so no sign-in needed to read it) and in Ayn. */
+        app.MapGet("/api/business/logo", async (IDb db, HttpContext http, CancellationToken ct) =>
+        {
+            await using var conn = await db.OpenAsync(ct);
+            var url = (await db.Query(conn).Query("core.company").Select("logo_url").OrderBy("company_id").Limit(1).GetAsync(cancellationToken: ct))
+                .Cast<IDictionary<string, object?>>().FirstOrDefault()?["logo_url"] as string;
+            http.Response.Headers.CacheControl = "private, max-age=300";
+            return LogoResult(url);
+        }).AllowAnonymous().WithTags("Business");
+
+        app.MapPut("/api/business/logo", async (LogoBody body, IDb db, CancellationToken ct) =>
+        {
+            var url = body.DataUrl?.Trim();
+            if (!string.IsNullOrEmpty(url))
+            {
+                if (!System.Text.RegularExpressions.Regex.IsMatch(url, @"^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$"))
+                    return Results.Json(new { code = "bad_logo", messageEn = "Use a PNG, JPG or WebP image.", messageAr = "استخدم صورة PNG أو JPG أو WebP." }, statusCode: 422);
+                if (url.Length > 400_000)
+                    return Results.Json(new { code = "logo_too_big", messageEn = "The logo is too large (keep it under 300 KB).", messageAr = "الشعار كبير جدًا." }, statusCode: 422);
+            }
+            await using var conn = await db.OpenAsync(ct);
+            var n = await db.Query(conn).Query("core.company").UpdateAsync(new Dictionary<string, object?> { ["logo_url"] = string.IsNullOrEmpty(url) ? null : url, ["updated_at_utc"] = DateTime.UtcNow }, cancellationToken: ct);
+            return n == 0 ? Results.Json(new { code = "no_company", messageEn = "Save the business details first.", messageAr = "احفظ بيانات المنشأة أولًا." }, statusCode: 409) : Results.NoContent();
+        }).RequireAuthorization(PermissionPolicy.For("company.edit")).WithTags("Business");
+
         app.MapGet("/api/business", async (IDb db, CancellationToken ct) =>
         {
             await using var conn = await db.OpenAsync(ct);
