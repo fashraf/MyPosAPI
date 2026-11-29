@@ -192,5 +192,5 @@ function Set-AlwaysOn([string]$Pool, [string]$Site) {
       Set-ItemProperty "IIS:\AppPools\$Pool" -Name recycling.periodicRestart.time -Value ([TimeSpan]::Zero)
     }
     if ($Site -and (Get-Website -Name $Site)) { Set-ItemProperty "IIS:\Sites\$Site" -Name applicationDefaults.preloadEnabled -Value $true }
-  } catch { Write-Host "   (could not set always-on for $Pool: $($_.Exception.Message))" }
+  } catch { Write-Host "   (could not set always-on for ${Pool}: $($_.Exception.Message))" }
 }
