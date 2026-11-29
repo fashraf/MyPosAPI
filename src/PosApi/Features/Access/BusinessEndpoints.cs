@@ -28,13 +28,11 @@ public static class BusinessEndpoints
         app.MapGet("/api/business/logo", async (IDb db, HttpContext http, CancellationToken ct) =>
         {
             await using var conn = await db.OpenAsync(ct);
-            var url = (await db.Query(conn).Query("core.company").Select("logo_url").OrderBy("company_id").Limit(1).GetAsync(cancellationToken: ct))
-                .Cast<IDictionary<string, object?>>().FirstOrDefault()?["logo_url"] as string;
-            http.Response.Headers.CacheControl = "private, max-age=300";
-            return LogoResult(url);
+            var logo = await LogoStore.ReadAsync(db, conn, ct);
+            http.Response.Headers.CacheControl = "no-cache";
+            return logo is null ? Results.NoContent() : Results.File(logo.Value.Bytes, logo.Value.Type);
         }).AllowAnonymous().WithTags("Business");
 
-        /* The business name for the sign-in screen (next to the logo), so no sign-in needed. Name only, nothing private. */
         app.MapGet("/api/business/brand", async (IDb db, CancellationToken ct) =>
         {
             await using var conn = await db.OpenAsync(ct);
@@ -42,7 +40,7 @@ public static class BusinessEndpoints
             return Results.Ok(new { nameEn = en, nameAr = ar });
         }).AllowAnonymous().WithTags("Business");
 
-        app.MapPut("/api/business/logo", async (LogoBody body, IDb db, CancellationToken ct) =>
+        app.MapPut("/api/business/logo", async (LogoBody body, IDb db, ICurrentUser user, CancellationToken ct) =>
         {
             var url = body.DataUrl?.Trim();
             if (!string.IsNullOrEmpty(url))
@@ -53,8 +51,8 @@ public static class BusinessEndpoints
                     return Results.Json(new { code = "logo_too_big", messageEn = "The logo is too large (keep it under 300 KB).", messageAr = "الشعار كبير جدًا." }, statusCode: 422);
             }
             await using var conn = await db.OpenAsync(ct);
-            var n = await db.Query(conn).Query("core.company").UpdateAsync(new Dictionary<string, object?> { ["logo_url"] = string.IsNullOrEmpty(url) ? null : url, ["updated_at_utc"] = DateTime.UtcNow }, cancellationToken: ct);
-            return n == 0 ? Results.Json(new { code = "no_company", messageEn = "Save the business details first.", messageAr = "احفظ بيانات المنشأة أولًا." }, statusCode: 409) : Results.NoContent();
+            await LogoStore.SaveAsync(db, conn, string.IsNullOrEmpty(url) ? null : url, user.Username, ct);
+            return Results.NoContent();
         }).RequireAuthorization(PermissionPolicy.For("company.edit")).WithTags("Business");
 
         app.MapGet("/api/business", async (IDb db, CancellationToken ct) =>
