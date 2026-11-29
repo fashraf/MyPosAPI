@@ -96,6 +96,18 @@ public static class ConsoleEndpoints
         await using var c = await control.OpenAsync(ct);
         var rows = (await control.Query(c).Query("control.tenant").OrderBy("tenant_id").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToList();
         var figures = await metrics.ForAllAsync(rows.Select(control.ToTenant), fresh, ct);
+        /* Keep the control record's name equal to the restaurant's own name, so every Ayn page shows the real client. */
+        foreach (var r in rows)
+        {
+            var f = figures.GetValueOrDefault(Convert.ToInt64(r["tenant_id"]));
+            if (f?.NameEn is null || (f.NameEn == r["name"] as string && f.NameAr == r["name_ar"] as string)) continue;
+            try
+            {
+                await control.Query(c).Query("control.tenant").Where("tenant_id", r["tenant_id"]).UpdateAsync(new Dictionary<string, object?> { ["name"] = f.NameEn, ["name_ar"] = f.NameAr }, cancellationToken: ct);
+                r["name"] = f.NameEn; r["name_ar"] = f.NameAr;
+            }
+            catch { /* shown correctly below anyway */ }
+        }
         return new Loaded(rows, figures, SchemaMigrator.LatestClientVersion());
     }
 
@@ -139,7 +151,7 @@ public static class ConsoleEndpoints
         {
             ["id"] = id.ToString(CultureInfo.InvariantCulture), ["slug"] = slug, ["guid"] = r.TryGetValue("client_guid", out var guid) ? guid as string : null,
             ["url"] = $"https://{(r["custom_host"] as string) ?? $"{slug}.{control.Options.RootDomain}"}",
-            ["name"] = (string)r["name"]!, ["nameAr"] = (r["name_ar"] as string) ?? (string)r["name"]!,
+            ["name"] = f?.NameEn ?? (string)r["name"]!, ["nameAr"] = f?.NameAr ?? (r["name_ar"] as string) ?? (string)r["name"]!,
             ["plan"] = (r["plan_code"] as string) ?? (r["plan"] as string) ?? "Basic",
             ["region"] = r["city"] as string, ["industry"] = r["business_type"] as string, ["businessType"] = r["business_type"] as string,
             ["status"] = shownStatus, ["setupStatus"] = status,

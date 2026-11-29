@@ -67,7 +67,8 @@ public static partial class ObservabilityEndpoints
         var q = control.Query(c).Query("control.tenant").Where("status", "<>", "setup");
         if (only is not null) q = q.Where("tenant_id", only);
         return (await q.GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>()
-            .Select(r => new ClientRef(Convert.ToInt64(r["tenant_id"]), (string)r["name"]!, control.ToTenant(r))).ToList();
+            .Select(r => new ClientRef(Convert.ToInt64(r["tenant_id"]),
+                ClientMetrics.KnownNames.TryGetValue(Convert.ToInt64(r["tenant_id"]), out var n) ? n.En : (string)r["name"]!, control.ToTenant(r))).ToList();
     }
 
     /// <summary>Runs the same read in every client's database (in parallel, 8 s each); a client that fails is skipped and named.</summary>

@@ -38,9 +38,8 @@ public static class BusinessEndpoints
         app.MapGet("/api/business/brand", async (IDb db, CancellationToken ct) =>
         {
             await using var conn = await db.OpenAsync(ct);
-            var row = (await db.Query(conn).Query("core.company").Select("name_en", "name_ar", "logo_url").OrderBy("company_id").Limit(1).GetAsync(cancellationToken: ct))
-                .Cast<IDictionary<string, object?>>().FirstOrDefault();
-            return Results.Ok(new { nameEn = row?["name_en"] as string, nameAr = row?["name_ar"] as string, hasLogo = !string.IsNullOrEmpty(row?["logo_url"] as string) });
+            var (en, ar) = await PosApi.Tenancy.BusinessName.ReadAsync(db, conn, ct);
+            return Results.Ok(new { nameEn = en, nameAr = ar });
         }).AllowAnonymous().WithTags("Business");
 
         app.MapPut("/api/business/logo", async (LogoBody body, IDb db, CancellationToken ct) =>

@@ -28,6 +28,8 @@ public sealed record ClientFigures
     public long? DatabaseBytes { get; init; }
     public long SchemaVersion { get; init; }
     public bool RestaurantOpen { get; init; }
+    public string? NameEn { get; init; }
+    public string? NameAr { get; init; }
     public DateTime ReadAtUtc { get; init; } = DateTime.UtcNow;
 }
 
@@ -37,6 +39,9 @@ public sealed record ClientFigures
 /// </summary>
 public sealed class ClientMetrics(IDb db)
 {
+    /// <summary>The restaurant names last read from each client database (tenant id → English, Arabic).</summary>
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<long, (string En, string Ar)> KnownNames = new();
+
     private static readonly TimeSpan CacheFor = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(6);
     private readonly ConcurrentDictionary<long, ClientFigures> _cache = new();
@@ -81,9 +86,11 @@ public sealed class ClientMetrics(IDb db)
             long? size;
             try { size = await Dapper.SqlMapper.ExecuteScalarAsync<long?>(conn, db.Provider.Dialect.DatabaseSizeBytes); } catch { size = null; }
 
+            var (nameEn, nameAr) = await BusinessName.ReadAsync(db, conn, ct);
+            if (nameEn is not null) KnownNames[tenant.Id] = (nameEn, nameAr ?? nameEn);
             return new ClientFigures
             {
-                Reachable = true,
+                Reachable = true, NameEn = nameEn, NameAr = nameAr,
                 Branches = (int)await Count(() => q.Query("core.branch")),
                 Users = (int)await Count(() => q.Query("core.app_user")),
                 UsersActive = (int)await Count(() => q.Query("core.app_user").Where("status", "active")),
