@@ -55,6 +55,7 @@ public static class AynEndpoints
         g.MapGet("/support/issues", IssuesAsync);
         g.MapGet("/find", FindAsync);
         g.MapGet("/pulse", PulseAsync);
+        g.MapGet("/today", TodayAsync);
         /* Sliding sign-in: Ayn renews its token every few minutes while open, so nobody is signed out mid-work. */
         g.MapPost("/auth/renew", (ICurrentUser user, IJwtTokenService tokens, IConfiguration config) =>
         {
@@ -818,6 +819,125 @@ public static class AynEndpoints
         return hit.Client is null ? null : $"{hit.Value[0]["name_en"]} at {hit.Client.Name}";
     }
 
+    private sealed record TodayLogin(string ClientId, string Client, string Name, string Login, string? Role, DateTime First, DateTime Last, int Count, string? Ip);
+
+    /* ══════════════════════════════════════ today: who signed in, what happened ══ */
+
+    /// <summary>
+    /// Today (Riyadh day) across every client: who signed in and when, and a feed of what happened — sign-ins, orders,
+    /// new users, failed requests, emails/SMS and new clients. Read live from each client's own database.
+    /// </summary>
+    private static async Task<IResult> TodayAsync(ControlStore control, IDb db, long? clientId, CancellationToken ct)
+    {
+        var riyadhNow = DateTime.UtcNow.AddHours(3);
+        var start = riyadhNow.Date.AddHours(-3);
+        var (ok, failed) = await EachAsync(db, await ClientsAsync(control, clientId, ct), async (cl, conn) => new
+        {
+            /* Sign-ins from the audit trail: the password step names the person; failures are kept there too. */
+            logins = await Rows(db, conn, f => f.Query("audit.audit_entry").Where("action", "LOGIN").Where("api_path", "/api/auth/login").Where("status_code", 200)
+                .Where("occurred_at_utc", ">=", start).WhereNotNull("username")
+                .OrderByDesc("occurred_at_utc").Select("username as identifier", "ip_address", "occurred_at_utc as attempted_at_utc").Limit(500), ct),
+            failedLogins = (await Rows(db, conn, f => f.Query("audit.audit_entry").Where("action", "LOGIN").Where("occurred_at_utc", ">=", start)
+                .Where("status_code", ">=", 400).SelectRaw("COUNT(*) AS n"), ct)).First(),
+            users = await Rows(db, conn, f => f.Query("core.app_user").Select("user_id", "username", "email", "name_en", "role_id", "created_at_utc", "created_by", "last_login_at_utc"), ct),
+            orders = await Rows(db, conn, f => f.Query("sales.sale").Where("sold_at_utc", ">=", start).OrderByDesc("sold_at_utc")
+                .Select("invoice_no", "order_no", "status", "order_type", "total_h", "cashier_name", "sold_at_utc").Limit(300), ct),
+            errors = await Rows(db, conn, f => f.Query("audit.request_timing").Where("occurred_at_utc", ">=", start).Where("status_code", ">=", 500)
+                .OrderByDesc("occurred_at_utc").Select("api_path", "http_method", "status_code", "error_message", "username", "current_page", "occurred_at_utc").Limit(100), ct),
+            messages = await Rows(db, conn, f => f.Query("core.notification_log").Where("created_at_utc", ">=", start).OrderByDesc("created_at_utc")
+                .Select("channel", "event", "recipient", "status", "error", "created_at_utc").Limit(200), ct),
+        }, ct);
+
+        var feed = new List<(DateTime At, object Row)>();
+        var logins = new List<TodayLogin>();
+        long orders = 0, salesH = 0, errors = 0, newUsers = 0, messages = 0, failedMessages = 0, failedLogins = 0;
+        var people = new HashSet<string>();
+        foreach (var x in ok)
+        {
+            var c = x.Client; var cid = Id(c.Id);
+            string Key(object? v) => ((v as string) ?? "").Trim().ToLowerInvariant();
+            var byLogin = new Dictionary<string, IDictionary<string, object?>>();
+            foreach (var u in x.Value.users)
+            {
+                if (Key(u["email"]) is { Length: > 0 } e) byLogin[e] = u;
+                if (Key(u["username"]) is { Length: > 0 } n) byLogin.TryAdd(n, u);
+            }
+            failedLogins += L(x.Value.failedLogins["n"]);
+
+            /* Signed in another way (a PIN, a refreshed session) with no password step today: the last sign-in time. */
+            var named = x.Value.logins.Select(r => Key(r["identifier"])).ToHashSet();
+            var extra = x.Value.users.Where(u => Dt(u["last_login_at_utc"]) >= start && !named.Contains(Key(u["email"])) && !named.Contains(Key(u["username"])))
+                .Select(u => (IDictionary<string, object?>)new Dictionary<string, object?>
+                    { ["identifier"] = (u["email"] as string) ?? (u["username"] as string), ["ip_address"] = null, ["attempted_at_utc"] = u["last_login_at_utc"] });
+            foreach (var group in x.Value.logins.Concat(extra).GroupBy(r => Key(r["identifier"])))
+            {
+                var u = byLogin.GetValueOrDefault(group.Key);
+                var name = (u?["name_en"] as string) ?? group.Key;
+                var times = group.Select(r => Dt(r["attempted_at_utc"])!.Value).OrderBy(t => t).ToList();
+                people.Add($"{cid}:{group.Key}");
+                logins.Add(new TodayLogin(cid, c.Name, name, group.Key, u?["role_id"] as string, times[0], times[^1], times.Count, group.First()["ip_address"] as string));
+                foreach (var r in group)
+                    feed.Add((Dt(r["attempted_at_utc"])!.Value, new { kind = "login", clientId = cid, client = c.Name, title = $"{name} signed in",
+                        detail = r["ip_address"] as string, at = Dt(r["attempted_at_utc"]) }));
+            }
+
+            foreach (var o in x.Value.orders)
+            {
+                var voided = (o["status"] as string) == "voided";
+                if (!voided) { orders++; salesH += L(o["total_h"]); }
+                feed.Add((Dt(o["sold_at_utc"])!.Value, new { kind = voided ? "void" : "order", clientId = cid, client = c.Name,
+                    title = $"{(voided ? "Cancelled" : "Order")} #{L(o["order_no"])} · invoice {L(o["invoice_no"])}",
+                    detail = $"SAR {L(o["total_h"]) / 100.0:0.00}{(o["cashier_name"] is string by ? $" · {by}" : "")}", at = Dt(o["sold_at_utc"]) }));
+            }
+
+            foreach (var u in x.Value.users.Where(u => Dt(u["created_at_utc"]) >= start))
+            {
+                newUsers++;
+                feed.Add((Dt(u["created_at_utc"])!.Value, new { kind = "user", clientId = cid, client = c.Name,
+                    title = $"New user {u["name_en"]}", detail = $"{u["role_id"]}{(u["created_by"] is string cb ? $" · by {cb}" : "")}", at = Dt(u["created_at_utc"]) }));
+            }
+
+            foreach (var e in x.Value.errors)
+            {
+                errors++;
+                feed.Add((Dt(e["occurred_at_utc"])!.Value, new { kind = "error", clientId = cid, client = c.Name,
+                    title = $"{e["status_code"]} on {e["http_method"]} {e["api_path"]}", detail = (e["error_message"] as string) ?? (e["current_page"] as string), at = Dt(e["occurred_at_utc"]) }));
+            }
+
+            foreach (var m in x.Value.messages)
+            {
+                messages++;
+                var bad = (m["status"] as string) is "failed" or "skipped";
+                if (bad) failedMessages++;
+                feed.Add((Dt(m["created_at_utc"])!.Value, new { kind = bad ? "messageFailed" : "message", clientId = cid, client = c.Name,
+                    title = $"{((m["channel"] as string) == "sms" ? "SMS" : "Email")} {m["event"]} to {m["recipient"]}", detail = (m["error"] as string) ?? (m["status"] as string), at = Dt(m["created_at_utc"]) }));
+            }
+        }
+
+        /* Clients set up today (control database). */
+        long newClients = 0;
+        await using (var cc = await control.OpenAsync(ct))
+        {
+            var rows = (await control.Query(cc).Query("control.tenant").Where("created_at_utc", ">=", start).Select("tenant_id", "name", "created_at_utc", "registered_by")
+                .GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToList();
+            foreach (var r in rows.Where(r => clientId is null || L(r["tenant_id"]) == clientId))
+            {
+                newClients++;
+                feed.Add((Dt(r["created_at_utc"])!.Value, new { kind = "client", clientId = Id(L(r["tenant_id"])), client = r["name"] as string,
+                    title = $"New client {r["name"]}", detail = r["registered_by"] as string, at = Dt(r["created_at_utc"]) }));
+            }
+        }
+
+        return Results.Ok(new
+        {
+            day = riyadhNow.ToString("yyyy-MM-dd"),
+            totals = new { logins = logins.Sum(l => l.Count), people = people.Count, failedLogins, orders, salesH, newUsers, errors, messages, failedMessages, newClients },
+            logins = logins.OrderByDescending(l => l.Last).ToList(),
+            feed = feed.OrderByDescending(f => f.At).Take(300).Select(f => f.Row).ToList(),
+            unreachable = failed,
+        });
+    }
+
     /* ══════════════════════════════════════ client logo ══ */
 
     private static async Task<IResult> ClientLogoAsync(long id, ControlStore control, IDb db, CancellationToken ct)
@@ -884,11 +1004,20 @@ public static class AynEndpoints
 
     /* ══════════════════════════════════════ every email / SMS sent by every client ══ */
 
-    private static async Task<IResult> NotificationLogAsync(ControlStore control, IDb db, long? clientId, string? status, string? channel, int? days, int? take, CancellationToken ct)
+    private static async Task<IResult> NotificationLogAsync(ControlStore control, IDb db, long? clientId, string? status, string? channel, int? days, int? take, string? account, CancellationToken ct)
     {
         var n = Math.Clamp(take ?? 300, 1, 2000);
         var since = DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 30, 1, 365));
-        var (ok, failed) = await EachAsync(db, await ClientsAsync(control, clientId, ct), (cl, conn) => Rows(db, conn, f =>
+        var clients = await ClientsAsync(control, clientId, ct);
+        if (string.Equals(account, "default", StringComparison.OrdinalIgnoreCase))
+        {
+            /* Only clients that send with the default account: no account of their own, or set to use the default. */
+            await using var cc = await control.OpenAsync(ct);
+            var own = (await control.Query(cc).Query("control.messaging_profile").Where("tenant_id", ">", 0).Where("use_default", false).Select("tenant_id")
+                .GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().Select(r => L(r["tenant_id"])).ToHashSet();
+            clients = clients.Where(c => !own.Contains(c.Id)).ToList();
+        }
+        var (ok, failed) = await EachAsync(db, clients, (cl, conn) => Rows(db, conn, f =>
             f.Query("core.notification_log").Where("created_at_utc", ">=", since).OrderByDesc("log_id").Limit(5000), ct), ct);
         var all = ok.SelectMany(x => x.Value.Select(r => new
         {

@@ -465,7 +465,10 @@ public static partial class ObservabilityEndpoints
     /// <summary>Sign-ins from each client's audit trail (LOGIN / LOGIN_FAILED), in the shape the screens read.</summary>
     internal static async Task<List<IDictionary<string, object?>>> LoginRows(IDb db, DbConnection conn, DateTime since, int take, CancellationToken ct)
     {
+        /* The code step (/api/auth/verify) is recorded before anyone is signed in, so it has no name; the password step
+           just before it names the person. Rows without a name only showed "Name not recorded". */
         var rows = await Rows(db, conn, f => f.Query("audit.audit_entry").WhereIn("action", new[] { "LOGIN", "LOGIN_FAILED" }).Where("occurred_at_utc", ">=", since)
+            .WhereNotNull("username")
             .Select("username", "action", "ip_address", "user_agent", "error_message", "occurred_at_utc").OrderByDesc("audit_id").Limit(take), ct);
         return rows.Select(r => (IDictionary<string, object?>)new Dictionary<string, object?>
         {

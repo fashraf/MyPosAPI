@@ -30,8 +30,12 @@ public sealed record ClientFigures
     public bool RestaurantOpen { get; init; }
     public string? NameEn { get; init; }
     public string? NameAr { get; init; }
+    /// <summary>The business owner's own sign-in record (first owner): the point of contact when Ayn has none saved.</summary>
+    public ClientOwner? Owner { get; init; }
     public DateTime ReadAtUtc { get; init; } = DateTime.UtcNow;
 }
+
+public sealed record ClientOwner(string? Name, string? Username, string? Email, string? Phone, string? Role, string? Status);
 
 /// <summary>
 /// Reads every client's database in parallel (a timeout each, cached for a minute), so the console's lists and totals
@@ -87,10 +91,21 @@ public sealed class ClientMetrics(IDb db)
             try { size = await Dapper.SqlMapper.ExecuteScalarAsync<long?>(conn, db.Provider.Dialect.DatabaseSizeBytes); } catch { size = null; }
 
             var (nameEn, nameAr) = await BusinessName.ReadAsync(db, conn, ct);
+            ClientOwner? owner = null;
+            try
+            {
+                var o = (await q.Query("core.app_user").Where("role_id", "rol_owner").OrderBy("user_id").Limit(1)
+                        .Select("name_en", "name_ar", "username", "email", "phone", "status").GetAsync(cancellationToken: ct))
+                    .Cast<IDictionary<string, object?>>().FirstOrDefault();
+                if (o is not null)
+                    owner = new ClientOwner((o["name_en"] as string) ?? (o["name_ar"] as string), o["username"] as string, o["email"] as string,
+                        o["phone"] as string, "Owner", o["status"] as string);
+            }
+            catch { owner = null; }
             if (nameEn is not null) KnownNames[tenant.Id] = (nameEn, nameAr ?? nameEn);
             return new ClientFigures
             {
-                Reachable = true, NameEn = nameEn, NameAr = nameAr,
+                Reachable = true, NameEn = nameEn, NameAr = nameAr, Owner = owner,
                 Branches = (int)await Count(() => q.Query("core.branch")),
                 Users = (int)await Count(() => q.Query("core.app_user")),
                 UsersActive = (int)await Count(() => q.Query("core.app_user").Where("status", "active")),
