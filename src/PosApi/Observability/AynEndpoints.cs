@@ -72,6 +72,7 @@ public static class AynEndpoints
         });
         g.MapGet("/clients/{id:long}/logo", ClientLogoAsync);
         g.MapGet("/checkup", CheckupAsync);
+        g.MapGet("/notifications", NotificationLogAsync);
         g.MapGet("/calendar", CalendarAsync);
     }
 
@@ -821,6 +822,29 @@ public static class AynEndpoints
         }
         catch { return Results.NoContent(); }
         finally { TenantContext.Current = null; }
+    }
+
+    /* ══════════════════════════════════════ every email / SMS sent by every client ══ */
+
+    private static async Task<IResult> NotificationLogAsync(ControlStore control, IDb db, long? clientId, string? status, int? take, CancellationToken ct)
+    {
+        var n = Math.Clamp(take ?? 300, 1, 2000);
+        var (ok, failed) = await EachAsync(db, await ClientsAsync(control, clientId, ct), (cl, conn) => Rows(db, conn, f =>
+        {
+            var q = f.Query("core.notification_log").OrderByDesc("log_id").Limit(n);
+            return string.IsNullOrWhiteSpace(status) ? q : q.Where("status", status);
+        }, ct), ct);
+        var items = ok.SelectMany(x => x.Value.Select(r => new
+        {
+            clientId = x.Client.Id.ToString(CultureInfo.InvariantCulture), client = x.Client.Name,
+            channel = r["channel"], @event = r["event"], recipient = r["recipient"], subject = r["subject"], status = r["status"],
+            error = r["error"], reference = r["reference"], providerId = r["provider_id"], at = Dt(r["created_at_utc"]), durationMs = r["duration_ms"],
+        })).OrderByDescending(x => x.at).Take(n).ToList();
+        return Results.Ok(new
+        {
+            totals = new { sent = items.Count(i => (string?)i.status == "sent"), failed = items.Count(i => (string?)i.status == "failed"), skipped = items.Count(i => (string?)i.status == "skipped") },
+            items, unreachable = failed,
+        });
     }
 
     /* ══════════════════════════════════════ check-up: is anything wrong? ══ */

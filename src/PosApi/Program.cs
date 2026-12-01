@@ -216,6 +216,10 @@ try
     builder.Services.AddSingleton(signingKeyProvider);
     builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
     builder.Services.AddScoped<IOtpService, OtpService>();
+    /* Email (Resend): the key lives only in the server's appsettings.Production.json (Email:ApiKey, Email:From). */
+    builder.Services.Configure<PosApi.Features.Notifications.EmailOptions>(builder.Configuration.GetSection("Email"));
+    builder.Services.AddHttpClient("resend", c => c.Timeout = TimeSpan.FromSeconds(15));
+    builder.Services.AddScoped<PosApi.Features.Notifications.Notifier>();
     builder.Services.AddScoped<ICurrentUser, CurrentUser>();
     builder.Services.Configure<PosApi.Tenancy.TenancyOptions>(builder.Configuration.GetSection(PosApi.Tenancy.TenancyOptions.Section));
     builder.Services.AddSingleton<PosApi.Tenancy.ControlStore>();
@@ -538,6 +542,7 @@ try
     PosApi.Features.Zatca.ZatcaSetupEndpoints.MapZatcaSetupEndpoints(app);
     PosApi.Features.SuperAdmin.SuperAdminEndpoints.MapSuperAdminEndpoints(app);
     PosApi.Features.Access.BusinessEndpoints.MapBusinessEndpoints(app);
+    PosApi.Features.Notifications.NotificationEndpoints.MapNotificationEndpoints(app);
     PosApi.Features.SuperAdmin.ConsoleEndpoints.MapConsoleEndpoints(app);
     PosApi.Observability.ObservabilityEndpoints.MapObservabilityEndpoints(app);
     PosApi.Observability.AynEndpoints.MapAynEndpoints(app);

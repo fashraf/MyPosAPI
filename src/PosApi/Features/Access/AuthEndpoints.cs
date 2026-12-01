@@ -1,3 +1,4 @@
+using SqlKata.Execution;
 using System.Data;
 using Dapper;
 using Microsoft.Data.SqlClient;
@@ -38,6 +39,8 @@ public sealed record RegisterRequest(
     RegistrationBusiness Business,
     RegistrationTax Tax);
 public sealed record OtpRequest(string ChallengeId, string Code, bool? RememberMe = null);
+public sealed record ForgotPasswordRequest(string? Identifier);
+public sealed record ResetPasswordRequest(string? ChallengeId, string? Code, string? NewPassword);
 public sealed record RefreshRequest(string RefreshToken);
 
 public sealed record SessionResponse(
@@ -67,6 +70,8 @@ public static class AuthEndpoints
         group.MapPost("/register", RegisterAsync).RequireRateLimiting("auth");
         group.MapPost("/login", RequestOtpAsync).RequireRateLimiting("auth");
         group.MapPost("/verify", VerifyOtpAsync).RequireRateLimiting("auth");
+        group.MapPost("/forgot-password", ForgotPasswordAsync).RequireRateLimiting("auth");
+        group.MapPost("/reset-password", ResetPasswordAsync).RequireRateLimiting("auth");
         group.MapPost("/refresh", RefreshAsync).RequireRateLimiting("standard");
         group.MapPost("/logout", LogoutAsync).RequireAuthorization().RequireRateLimiting("standard");
         group.MapGet("/me", MeAsync).RequireAuthorization().RequireRateLimiting("standard");
@@ -159,6 +164,49 @@ public static class AuthEndpoints
     }
 
     /// <summary>
+    /// Forgot password: emails a reset code to the person's own address. The answer is the same whether or not the
+    /// account exists, so the form cannot be used to find out who is registered.
+    /// </summary>
+    private static async Task<IResult> ForgotPasswordAsync(ForgotPasswordRequest request, IAuthStore store, IOtpService otp, CancellationToken ct)
+    {
+        var identifier = request.Identifier?.Trim();
+        if (string.IsNullOrEmpty(identifier))
+            return Results.BadRequest(ApiError.Create("identifier_required", "Enter your email or mobile number.", "أدخل بريدك الإلكتروني أو رقم جوالك."));
+        await using var connection = await store.OpenAsync(ct);
+        var user = await store.FindByIdentifierAsync(connection, identifier, ct);
+        var challenge = await otp.IssueAsync(identifier, "reset", ct, user?.Email);
+        return Results.Ok(new { challengeId = challenge.ChallengeId, expiresAtUtc = challenge.ExpiresAtUtc, devMode = challenge.IsDevCode });
+    }
+
+    /// <summary>Forgot password, step two: the emailed code plus a new password.</summary>
+    private static async Task<IResult> ResetPasswordAsync(ResetPasswordRequest request, IAuthStore store, IOtpService otp, IPasswordHasher hasher, IDb db, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.ChallengeId) || string.IsNullOrWhiteSpace(request.Code))
+            return Results.BadRequest(ApiError.Create("code_required", "Enter the code from the email.", "أدخل الرمز المرسل إلى بريدك."));
+        if (string.IsNullOrEmpty(request.NewPassword) || request.NewPassword.Length < 8)
+            return Results.BadRequest(ApiError.Create("weak_password", "Use at least 8 characters.", "استخدم 8 أحرف على الأقل."));
+        await using var connection = await store.OpenAsync(ct);
+        var row = (await db.Query(connection).Query("core.otp_challenge").Where("challenge_id", request.ChallengeId).Select("identifier", "purpose").GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>().FirstOrDefault();
+        if (row is null || row["purpose"] as string != "reset")
+            return Results.BadRequest(ApiError.Create("invalid_code", "That code is not valid. Ask for a new one.", "الرمز غير صحيح. اطلب رمزًا جديدًا."));
+        var result = await otp.VerifyAsync(request.ChallengeId, request.Code.Trim(), ct);
+        if (result != OtpResult.Valid)
+            return Results.BadRequest(ApiError.Create(result == OtpResult.Expired ? "code_expired" : "invalid_code",
+                result == OtpResult.Expired ? "The code has expired. Ask for a new one." : "That code is not correct.",
+                result == OtpResult.Expired ? "انتهت صلاحية الرمز. اطلب رمزًا جديدًا." : "الرمز غير صحيح."));
+        var user = await store.FindByIdentifierAsync(connection, (string)row["identifier"]!, ct);
+        if (user is null)
+            return Results.BadRequest(ApiError.Create("invalid_code", "That code is not valid. Ask for a new one.", "الرمز غير صحيح. اطلب رمزًا جديدًا."));
+        var (hash, salt) = hasher.Hash(request.NewPassword);
+        await db.Query(connection).Query("core.app_user").Where("user_id", long.Parse(user.UserId)).UpdateAsync(new Dictionary<string, object?>
+        {
+            ["password_hash"] = hash, ["password_salt"] = salt, ["updated_at_utc"] = DateTime.UtcNow,
+        }, cancellationToken: ct);
+        return Results.Ok(new { reset = true });
+    }
+
+    /// <summary>
     /// Step one.
     ///
     /// In two-step mode this sends a code. In single-step mode it verifies a
@@ -202,7 +250,8 @@ public static class AuthEndpoints
 
         /*----------------------------------------------- two-step: send a code */
 
-        var challenge = await otp.IssueAsync(identifier, "login", ct);
+        /* The code is emailed only to the person's own address on record, never to whatever was typed. */
+        var challenge = await otp.IssueAsync(identifier, "login", ct, user?.Email);
 
         if (user is null)
         {
