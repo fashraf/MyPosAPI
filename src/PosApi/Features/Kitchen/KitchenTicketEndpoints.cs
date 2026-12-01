@@ -28,9 +28,10 @@ public static class KitchenTicketEndpoints
         });
 
         /* Create or update one ticket with the whole ticket the device holds. */
-        g.MapPut("/{invoiceNo:long}", async (long invoiceNo, JsonObject body, IDb db, CancellationToken ct) =>
+        g.MapPut("/{invoiceNo:long}", async (long invoiceNo, JsonObject body, IDb db, HttpContext http, CancellationToken ct) =>
         {
             var status = TenantSeeder.S(body, "status") ?? "open";
+            var justCompleted = false;
             if (status.Length > 20)
                 return Results.Json(ApiError.Create("bad_status", "Unknown ticket status.", "حالة طلب المطبخ غير معروفة."), statusCode: 422);
             var now = DateTime.UtcNow;
@@ -41,6 +42,8 @@ public static class KitchenTicketEndpoints
                 var q = db.Query(conn);
                 if (!await q.Query("sales.sale").Where("invoice_no", invoiceNo).ExistsAsync(tx)) return 404;
                 var row = new Dictionary<string, object?> { ["status"] = status, ["document_json"] = body.ToJsonString(), ["updated_at_utc"] = now };
+                var before = (await q.Query("sales.kitchen_ticket").Where("invoice_no", invoiceNo).Select("status").GetAsync(tx)).Cast<IDictionary<string, object?>>().FirstOrDefault()?["status"] as string;
+                justCompleted = status == "completed" && before != "completed";
                 if (await q.Query("sales.kitchen_ticket").Where("invoice_no", invoiceNo).ExistsAsync(tx))
                     await q.Query("sales.kitchen_ticket").Where("invoice_no", invoiceNo).UpdateAsync(row, tx);
                 else
@@ -50,6 +53,17 @@ public static class KitchenTicketEndpoints
                 }
                 return 200;
             }, ct);
+            if (outcome == 200 && justCompleted)
+            {
+                /* Handed over / delivered: tell the people who asked for it. */
+                await using var c2 = await db.OpenAsync(ct);
+                object? sale = await db.Query(c2).Query("sales.sale").Where("invoice_no", invoiceNo).FirstOrDefaultAsync(cancellationToken: ct);
+                if (sale is not null)
+                {
+                    var saleDoc = PosApi.Features.Sales.SalesEndpoints.SaleDoc(PosApi.Features.Sales.RestaurantSessionEndpoints.Row(sale));
+                    PosApi.Features.Notifications.Notifier.InBackground(http.RequestServices, n => n.OrderAlertAsync("delivered", saleDoc, null, CancellationToken.None));
+                }
+            }
             return outcome == 404
                 ? Results.Json(ApiError.Create("not_found", "There is no order with that number.", "لا يوجد طلب بهذا الرقم."), statusCode: 404)
                 : Results.Ok(body);

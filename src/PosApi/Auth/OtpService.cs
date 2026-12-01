@@ -94,16 +94,13 @@ public sealed class OtpService : IOtpService
             _logger.LogInformation("OTP issued for {Identifier}, purpose {Purpose}.", identifier, purpose);
             if (!string.IsNullOrWhiteSpace(emailTo) && _notifier is not null)
             {
+                /* The sign-in code is always sent; the reset code follows the business's choice. */
                 var settings = await _notifier.SettingsAsync(ct);
-                var wanted = settings.EmailEnabled && (purpose == "reset" ? settings.ForgotPasswordEmail : settings.OtpEmail);
-                if (wanted)
+                if (purpose != "reset" || settings.ForgotPasswordEmail)
                 {
-                    var (subject, en, ar) = purpose == "reset"
-                        ? ("Your password reset code", "Use this code to set a new password. It expires in " + _options.OtpValidMinutes + " minutes.", "استخدم هذا الرمز لتعيين كلمة مرور جديدة.")
-                        : ("Your sign-in code", "Use this code to sign in. It expires in " + _options.OtpValidMinutes + " minutes.", "استخدم هذا الرمز لتسجيل الدخول.");
-                    await _notifier.EmailAsync(purpose == "reset" ? "forgot_password" : "otp", emailTo, subject,
-                        PosApi.Features.Notifications.Notifier.Wrap(subject, en + PosApi.Features.Notifications.Notifier.CodeBox(code), subject == "Your sign-in code" ? "رمز الدخول" : "رمز إعادة التعيين", ar + PosApi.Features.Notifications.Notifier.CodeBox(code)),
-                        identifier, ct, settings.SenderName);
+                    var business = await _notifier.BusinessNameAsync(ct);
+                    var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Otp(business, code, _options.OtpValidMinutes, purpose == "reset");
+                    await _notifier.EmailAsync(purpose == "reset" ? "forgot_password" : "otp", emailTo, subject, html, identifier, ct);
                 }
             }
         }

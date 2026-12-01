@@ -193,20 +193,8 @@ public static class SalesEndpoints
                 feed.Publish(long.Parse(doc["invoiceNumber"]!.ToString()), (int)doc["orderNo"]!, L(doc, "totalH"),
                     TenantSeeder.S(doc, "branchId") ?? "", TenantSeeder.S(doc, "orderType"));
                 /* "New order" email/SMS to the people the business chose — after the response, never slowing the till. */
-                var inv = doc["invoiceNumber"]!.ToString(); var ord = doc["orderNo"]?.ToString(); var amount = L(doc, "totalH") / 100m;
-                PosApi.Features.Notifications.Notifier.InBackground(http.RequestServices, async n =>
-                {
-                    var st = await n.SettingsAsync(CancellationToken.None);
-                    var subject = $"New order #{ord} · invoice {inv} · SAR {amount:0.00}";
-                    var html = PosApi.Features.Notifications.Notifier.Wrap("New order", $"Order <b>#{ord}</b>, invoice <b>{inv}</b>, total <b>SAR {amount:0.00}</b>.",
-                        "طلب جديد", $"الطلب <b>#{ord}</b>، الفاتورة <b>{inv}</b>، الإجمالي <b>{amount:0.00} ر.س</b>.");
-                    if (st.EmailEnabled && st.NewOrderEmail)
-                        foreach (var to in PosApi.Features.Notifications.Notifier.Split(st.NewOrderEmails))
-                            await n.EmailAsync("new_order", to, subject, html, inv, CancellationToken.None, st.SenderName);
-                    if (st.SmsEnabled && st.NewOrderSms)
-                        foreach (var m in PosApi.Features.Notifications.Notifier.Split(st.NewOrderMobiles))
-                            await n.SmsAsync("new_order", m, subject, inv, CancellationToken.None);
-                });
+                var alertDoc = doc.DeepClone().AsObject();
+                PosApi.Features.Notifications.Notifier.InBackground(http.RequestServices, n => n.OrderAlertAsync("new", alertDoc, null, CancellationToken.None));
             }
             return Results.Ok(doc);
         }
@@ -251,7 +239,7 @@ public static class SalesEndpoints
     }
 
     /// <summary>Cancel a sale: it stays on record (an issued invoice is never deleted) and its stock goes back.</summary>
-    private static async Task<IResult> VoidAsync(long saleId, VoidRequest body, IDb db, ICurrentUser user, CancellationToken ct)
+    private static async Task<IResult> VoidAsync(long saleId, VoidRequest body, IDb db, ICurrentUser user, HttpContext http, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(body.Reason)) return Error(422, "reason_required", "Give a reason for cancelling.", "اذكر سبب الإلغاء.");
         var actor = string.IsNullOrWhiteSpace(body.VoidedBy) ? user.Username : body.VoidedBy!;
@@ -293,6 +281,11 @@ public static class SalesEndpoints
                 }
                 return SaleDoc(RestaurantSessionEndpoints.Row(await q.Query("sales.sale").Where("sale_id", saleId).FirstAsync(tx)));
             }, ct);
+            /* Cancelled, or edited (cancelled and replaced by a new invoice): tell the people who asked. */
+            var voidDoc = doc.DeepClone().AsObject();
+            var edited = !string.IsNullOrWhiteSpace(body.ReplacedByInvoice);
+            var why = edited ? $"Replaced by invoice {body.ReplacedByInvoice}. Reason: {body.Reason}" : $"Reason: {body.Reason} (by {actor})";
+            PosApi.Features.Notifications.Notifier.InBackground(http.RequestServices, n => n.OrderAlertAsync(edited ? "edited" : "cancelled", voidDoc, why, CancellationToken.None));
             return Results.Ok(doc);
         }
         catch (RuleException r)

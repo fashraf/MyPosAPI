@@ -219,6 +219,7 @@ try
     /* Email (Resend): the key lives only in the server's appsettings.Production.json (Email:ApiKey, Email:From). */
     builder.Services.Configure<PosApi.Features.Notifications.EmailOptions>(builder.Configuration.GetSection("Email"));
     builder.Services.AddHttpClient("resend", c => c.Timeout = TimeSpan.FromSeconds(15));
+    builder.Services.AddScoped<PosApi.Features.Notifications.MessagingStore>();
     builder.Services.AddScoped<PosApi.Features.Notifications.Notifier>();
     builder.Services.AddScoped<ICurrentUser, CurrentUser>();
     builder.Services.Configure<PosApi.Tenancy.TenancyOptions>(builder.Configuration.GetSection(PosApi.Tenancy.TenancyOptions.Section));
