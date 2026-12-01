@@ -546,6 +546,7 @@ try
     PosApi.Features.SuperAdmin.SuperAdminEndpoints.MapSuperAdminEndpoints(app);
     PosApi.Features.Access.BusinessEndpoints.MapBusinessEndpoints(app);
     PosApi.Features.Notifications.NotificationEndpoints.MapNotificationEndpoints(app);
+    PosApi.Features.Devices.DeviceHealthEndpoints.MapDeviceHealthEndpoints(app);
     PosApi.Features.SuperAdmin.ConsoleEndpoints.MapConsoleEndpoints(app);
     PosApi.Observability.ObservabilityEndpoints.MapObservabilityEndpoints(app);
     PosApi.Observability.AynEndpoints.MapAynEndpoints(app);

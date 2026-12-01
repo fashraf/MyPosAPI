@@ -56,6 +56,8 @@ public static class AynEndpoints
         g.MapGet("/find", FindAsync);
         g.MapGet("/pulse", PulseAsync);
         g.MapGet("/today", TodayAsync);
+        g.MapGet("/devices/health", (ControlStore c, long? clientId, int? days, CancellationToken ct) => PosApi.Features.Devices.DeviceHealthEndpoints.ListAsync(c, clientId, days, ct));
+        g.MapPost("/devices/{clientId:long}/{deviceId}/ping", (long clientId, string deviceId, ControlStore c, CancellationToken ct) => PosApi.Features.Devices.DeviceHealthEndpoints.PingAsync(clientId, deviceId, c, ct));
         /* Sliding sign-in: Ayn renews its token every few minutes while open, so nobody is signed out mid-work. */
         g.MapPost("/auth/renew", (ICurrentUser user, IJwtTokenService tokens, IConfiguration config) =>
         {

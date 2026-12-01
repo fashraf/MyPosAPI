@@ -371,7 +371,7 @@ public static class ConsoleEndpoints
                 {
                     id = sid.ToString(CultureInfo.InvariantCulture), invoiceNo = Convert.ToString(s["invoice_no"], CultureInfo.InvariantCulture), at = Dt(s["sold_at_utc"]),
                     branchId = Convert.ToString(s["branch_id"], CultureInfo.InvariantCulture), branchName = branches.GetValueOrDefault(L(s["branch_id"])),
-                    deviceId = (string?)null, cashier = s["cashier_name"] as string, items = items.GetValueOrDefault(sid), method = methods.GetValueOrDefault(sid, "—"),
+                    deviceId = SourceOf(s)?["deviceId"]?.ToString(), source = SourceOf(s), cashier = s["cashier_name"] as string, items = items.GetValueOrDefault(sid), method = methods.GetValueOrDefault(sid, "—"),
                     netH = total - vat, vatH = vat, totalH = total,
                     signedTotalH = status == "voided" ? 0 : total,
                     status = status == "voided" ? "void" : status is "returned" or "partially_returned" ? "refunded" : "completed",
@@ -841,4 +841,15 @@ public static class ConsoleEndpoints
 
     private static string? Pick(object? saved, string? fallback) =>
         saved is string v && !string.IsNullOrWhiteSpace(v) ? v : (string.IsNullOrWhiteSpace(fallback) ? null : fallback);
+
+    /// <summary>Where a sale was taken (web or app, which device and versions), from its stored document.</summary>
+    private static System.Text.Json.Nodes.JsonNode? SourceOf(IDictionary<string, object?> sale)
+    {
+        try
+        {
+            return sale.TryGetValue("document_json", out var d) && d is string json && json.Length > 0
+                ? System.Text.Json.Nodes.JsonNode.Parse(json)?["source"]?.DeepClone() : null;
+        }
+        catch { return null; }
+    }
 }
