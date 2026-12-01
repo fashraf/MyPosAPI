@@ -109,6 +109,18 @@ public static class SalesEndpoints
                 document["id"] = saleId.ToString(CultureInfo.InvariantCulture); document["invoiceNumber"] = invoiceNumber; document["orderNo"] = orderNo;
                 document["sessionId"] = sessionId.ToString(CultureInfo.InvariantCulture); document["status"] = "completed"; document["soldAt"] = issuedAt;
                 document["createdAt"] = issuedAt; document["updatedAt"] = issuedAt;
+                /* Taken offline: the device's "pending" marker ends here (the server now has it); when it was really
+                   taken stays as offlineAt. */
+                document.Remove("pendingSync");
+                if (document["offlineAt"] is not null) document["syncedAt"] = issuedAt;
+                /* Where the order was taken: what the device says (web or app, which device, which versions), plus
+                   what the server saw itself. */
+                var source = document["source"] as JsonObject ?? new JsonObject();
+                source["ip"] = http.Connection.RemoteIpAddress?.ToString();
+                source["userAgent"] ??= http.Request.Headers.UserAgent.ToString() is { Length: > 0 } ua ? (ua.Length > 300 ? ua[..300] : ua) : null;
+                source["deviceId"] ??= http.Request.Headers["X-Device-Id"].ToString() is { Length: > 0 } did ? did : null;
+                source["channel"] ??= (http.Request.Headers.UserAgent.ToString().Contains("NazadPOSApp", StringComparison.Ordinal) ? "app" : "web");
+                document["source"] = source;
                 /* "Sold by" is whoever is signed in, from the server's own user record, never what the device sends. */
                 if (long.TryParse(user.UserId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sellerId))
                 {
