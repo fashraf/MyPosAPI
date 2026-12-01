@@ -11,7 +11,8 @@ public enum OtpResult { Valid, Invalid, Expired, TooManyAttempts, NotFound }
 
 public interface IOtpService
 {
-    Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct);
+    /// <summary>Creates a code. When emailTo is given (a known person's own address) the code is emailed to them.</summary>
+    Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null);
     Task<OtpResult> VerifyAsync(string challengeId, string code, CancellationToken ct);
 }
 
@@ -30,14 +31,17 @@ public sealed class OtpService : IOtpService
     private readonly AuthOptions _options;
     private readonly IHostEnvironment _environment;
     private readonly ILogger<OtpService> _logger;
+    private readonly PosApi.Features.Notifications.Notifier? _notifier;
 
     public OtpService(
         PosApi.Data.IDb db,
         IPasswordHasher hasher,
         IOptions<AuthOptions> options,
         IHostEnvironment environment,
-        ILogger<OtpService> logger)
+        ILogger<OtpService> logger,
+        PosApi.Features.Notifications.Notifier? notifier = null)
     {
+        _notifier = notifier;
         _db = db;
         _hasher = hasher;
         _options = options.Value;
@@ -49,7 +53,7 @@ public sealed class OtpService : IOtpService
        Remove Auth:UseFixedDevOtp once a sender is connected: with it, knowing someone's email is enough to sign in. */
     private bool UseDevCode => _options.UseFixedDevOtp;
 
-    public async Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct)
+    public async Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null)
     {
         var code = UseDevCode ? _options.FixedDevOtp : GenerateCode(_options.OtpLength);
         var (hash, salt) = _hasher.Hash(code);
@@ -86,9 +90,22 @@ public sealed class OtpService : IOtpService
         }
         else
         {
-            // The code itself is never logged. Once an SMS provider is wired in,
-            // this is where the send happens.
+            // The code itself is never logged.
             _logger.LogInformation("OTP issued for {Identifier}, purpose {Purpose}.", identifier, purpose);
+            if (!string.IsNullOrWhiteSpace(emailTo) && _notifier is not null)
+            {
+                var settings = await _notifier.SettingsAsync(ct);
+                var wanted = settings.EmailEnabled && (purpose == "reset" ? settings.ForgotPasswordEmail : settings.OtpEmail);
+                if (wanted)
+                {
+                    var (subject, en, ar) = purpose == "reset"
+                        ? ("Your password reset code", "Use this code to set a new password. It expires in " + _options.OtpValidMinutes + " minutes.", "استخدم هذا الرمز لتعيين كلمة مرور جديدة.")
+                        : ("Your sign-in code", "Use this code to sign in. It expires in " + _options.OtpValidMinutes + " minutes.", "استخدم هذا الرمز لتسجيل الدخول.");
+                    await _notifier.EmailAsync(purpose == "reset" ? "forgot_password" : "otp", emailTo, subject,
+                        PosApi.Features.Notifications.Notifier.Wrap(subject, en + PosApi.Features.Notifications.Notifier.CodeBox(code), subject == "Your sign-in code" ? "رمز الدخول" : "رمز إعادة التعيين", ar + PosApi.Features.Notifications.Notifier.CodeBox(code)),
+                        identifier, ct, settings.SenderName);
+                }
+            }
         }
 
         return new OtpChallenge(challengeId, expiresAt, UseDevCode);

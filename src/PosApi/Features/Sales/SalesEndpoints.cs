@@ -34,7 +34,7 @@ public static class SalesEndpoints
     public sealed record StockMove(string ItemId, decimal Quantity);
     public sealed record VoidRequest(string Reason, string? Code, string? VoidedBy, string? ReplacedByInvoice = null);
 
-    private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, CancellationToken ct)
+    private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, HttpContext http, CancellationToken ct)
     {
         var sale = body.Sale;
         var key = body.IdempotencyKey ?? TenantSeeder.S(sale, "idempotencyKey");
@@ -189,8 +189,25 @@ public static class SalesEndpoints
             }, ct);
             /* Announced only after the commit succeeded, and never for a replayed retry. */
             if (created)
+            {
                 feed.Publish(long.Parse(doc["invoiceNumber"]!.ToString()), (int)doc["orderNo"]!, L(doc, "totalH"),
                     TenantSeeder.S(doc, "branchId") ?? "", TenantSeeder.S(doc, "orderType"));
+                /* "New order" email/SMS to the people the business chose — after the response, never slowing the till. */
+                var inv = doc["invoiceNumber"]!.ToString(); var ord = doc["orderNo"]?.ToString(); var amount = L(doc, "totalH") / 100m;
+                PosApi.Features.Notifications.Notifier.InBackground(http.RequestServices, async n =>
+                {
+                    var st = await n.SettingsAsync(CancellationToken.None);
+                    var subject = $"New order #{ord} · invoice {inv} · SAR {amount:0.00}";
+                    var html = PosApi.Features.Notifications.Notifier.Wrap("New order", $"Order <b>#{ord}</b>, invoice <b>{inv}</b>, total <b>SAR {amount:0.00}</b>.",
+                        "طلب جديد", $"الطلب <b>#{ord}</b>، الفاتورة <b>{inv}</b>، الإجمالي <b>{amount:0.00} ر.س</b>.");
+                    if (st.EmailEnabled && st.NewOrderEmail)
+                        foreach (var to in PosApi.Features.Notifications.Notifier.Split(st.NewOrderEmails))
+                            await n.EmailAsync("new_order", to, subject, html, inv, CancellationToken.None, st.SenderName);
+                    if (st.SmsEnabled && st.NewOrderSms)
+                        foreach (var m in PosApi.Features.Notifications.Notifier.Split(st.NewOrderMobiles))
+                            await n.SmsAsync("new_order", m, subject, inv, CancellationToken.None);
+                });
+            }
             return Results.Ok(doc);
         }
         catch (RuleException r)

@@ -17,6 +17,7 @@ public sealed record AuthUser
     public DateOnly? AccessExpiresOn { get; init; }
     public string? PasswordHash { get; init; }
     public string? PasswordSalt { get; init; }
+    public string? Email { get; init; }
 }
 
 public sealed record RegistrationInput(
@@ -51,12 +52,12 @@ public sealed class AuthStore(IDb db, INumberSeries numbers) : IAuthStore
 
     public Task<AuthUser?> FindByIdentifierAsync(DbConnection c, string identifier, CancellationToken ct) =>
         c.QuerySingleOrDefaultAsync<AuthUser>(new CommandDefinition(
-            "SELECT CAST(user_id AS VARCHAR(20)) AS user_id, username, name_ar, name_en, role_id, status, access_expires_on, password_hash, password_salt FROM core.app_user WHERE email = @Identifier OR phone = @Identifier OR username = @Identifier",
+            "SELECT CAST(user_id AS VARCHAR(20)) AS user_id, username, name_ar, name_en, role_id, status, access_expires_on, password_hash, password_salt, email FROM core.app_user WHERE email = @Identifier OR phone = @Identifier OR username = @Identifier",
             new { Identifier = identifier }, cancellationToken: ct));
 
     public Task<AuthUser?> FindByIdAsync(DbConnection c, string userId, CancellationToken ct) =>
         c.QuerySingleOrDefaultAsync<AuthUser>(new CommandDefinition(
-            "SELECT CAST(user_id AS VARCHAR(20)) AS user_id, username, name_ar, name_en, role_id, status, access_expires_on, password_hash, password_salt FROM core.app_user WHERE user_id = @UserId", new { UserId = Id(userId) }, cancellationToken: ct));
+            "SELECT CAST(user_id AS VARCHAR(20)) AS user_id, username, name_ar, name_en, role_id, status, access_expires_on, password_hash, password_salt, email FROM core.app_user WHERE user_id = @UserId", new { UserId = Id(userId) }, cancellationToken: ct));
 
     /// <summary>Role permissions plus explicit grants, minus explicit denials (a denial always wins).</summary>
     public async Task<IReadOnlyList<string>> PermissionsAsync(DbConnection c, string userId, CancellationToken ct) =>
