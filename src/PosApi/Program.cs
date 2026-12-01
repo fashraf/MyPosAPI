@@ -408,6 +408,8 @@ try
     /* SaaS mode: which client (and so which database) this request is for, before anything reads a database. */
     /* Requests per minute for the server load gauge. */
     app.Use(async (context, next) => { await next(); PosApi.Observability.ServerSampler.CountRequest(context.Response.StatusCode); });
+    /* API contract version: headers on every response, too-old / too-new clients told before anything runs. */
+    app.Use((context, next) => PosApi.Common.ApiContract.Middleware(context, () => next()));
     app.UseMiddleware<PosApi.Tenancy.TenantResolutionMiddleware>();
 
     /*------------------------------------------------------------- pipeline */
@@ -567,6 +569,9 @@ try
     app.MapDeviceEndpoints();
     app.MapDiscoveryEndpoints();
     app.MapAuditEndpoints();
+
+    /* Which API contract this server speaks (no sign-in, no client database): apps check it on start. */
+    app.MapGet("/api/version", () => Results.Ok(PosApi.Common.ApiContract.Describe())).AllowAnonymous().WithTags("Health");
 
     app.MapGet("/health", () => Results.Ok(new
     {

@@ -12,7 +12,7 @@ public enum OtpResult { Valid, Invalid, Expired, TooManyAttempts, NotFound }
 public interface IOtpService
 {
     /// <summary>Creates a code. When emailTo is given (a known person's own address) the code is emailed to them.</summary>
-    Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null);
+    Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null, string? smsTo = null);
     Task<OtpResult> VerifyAsync(string challengeId, string code, CancellationToken ct);
 }
 
@@ -53,7 +53,7 @@ public sealed class OtpService : IOtpService
        Remove Auth:UseFixedDevOtp once a sender is connected: with it, knowing someone's email is enough to sign in. */
     private bool UseDevCode => _options.UseFixedDevOtp;
 
-    public async Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null)
+    public async Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null, string? smsTo = null)
     {
         var code = UseDevCode ? _options.FixedDevOtp : GenerateCode(_options.OtpLength);
         var (hash, salt) = _hasher.Hash(code);
@@ -101,6 +101,14 @@ public sealed class OtpService : IOtpService
                     var business = await _notifier.BusinessNameAsync(ct);
                     var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Otp(business, code, _options.OtpValidMinutes, purpose == "reset");
                     await _notifier.EmailAsync(purpose == "reset" ? "forgot_password" : "otp", emailTo, subject, html, identifier, ct);
+                }
+                /* The same code by SMS to the person's own mobile, when the business keeps "code by SMS" on (default)
+                   and an SMS account is set in Ayn; without one the attempt is logged as skipped. */
+                if (!string.IsNullOrWhiteSpace(smsTo) && settings.OtpSms && purpose != "register")
+                {
+                    var business = await _notifier.BusinessNameAsync(ct);
+                    var text = $"{business}: {code} is your {(purpose == "reset" ? "password reset" : "sign-in")} code. Valid {_options.OtpValidMinutes} min. / رمز التحقق: {code}";
+                    await _notifier.SmsAsync(purpose == "reset" ? "forgot_password" : "otp", smsTo, text, identifier, ct);
                 }
             }
         }

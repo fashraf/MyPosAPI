@@ -18,7 +18,7 @@ namespace PosApi.Features.Notifications;
 public sealed record NotificationSettings
 {
     public bool OtpEmail { get; init; } = true;          // always on (enforced on save)
-    public bool OtpSms { get; init; }
+    public bool OtpSms { get; init; } = true;           // on by default: the code also goes by SMS when an SMS account is set
     public bool ForgotPasswordEmail { get; init; } = true;
     public bool NewOrderEmail { get; init; }
     public bool NewOrderReceipt { get; init; } = true;  // include the receipt in the new-order email
