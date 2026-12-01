@@ -145,7 +145,12 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         else
         {
             provider = "-";
-            result = new(false, "failed", null, a is null ? "No email account is set up in Ayn for this client (or as the default)." : "Email is switched off for this client in Ayn.");
+            /* Say which account was used and what it is missing, so the fix is obvious from the message. */
+            var which = a?.Source == "client" ? "this client's own account" : "the default account";
+            result = new(false, "failed", null, a is null
+                ? "No email account is saved yet: this client uses the default account, and nothing is saved on Ayn → Health → Messaging → Default account."
+                : !a.Profile.EmailEnabled ? $"Email is switched off on {which} in Ayn (Messaging → Configure)."
+                : $"{char.ToUpper(which[0])}{which[1..]} has no SMTP host in Ayn (Messaging → Configure).");
         }
         await LogAsync("email", evt, to, subject, result, reference, provider, (int)watch.ElapsedMilliseconds, ct);
         return result;
