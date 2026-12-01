@@ -72,7 +72,18 @@ public static class AynEndpoints
         });
         g.MapGet("/clients/{id:long}/logo", ClientLogoAsync);
         g.MapGet("/checkup", CheckupAsync);
-        g.MapGet("/notifications", NotificationLogAsync);
+        g.MapGet("/messages", NotificationLogAsync);
+        g.MapGet("/messaging/default", async (PosApi.Features.Notifications.MessagingStore m, CancellationToken ct) => Results.Ok(await m.GetAsync(0, ct) ?? new PosApi.Features.Notifications.MessagingProfile { UseDefault = false }));
+        g.MapPut("/messaging/default", (PosApi.Features.Notifications.MessagingProfile body, PosApi.Features.Notifications.MessagingStore m, ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct) => SaveMessagingAsync(0, body, m, control, user, http, ct));
+        g.MapPost("/messaging/default/test", (PosApi.Features.Notifications.TestBody body, HttpContext http, CancellationToken ct) => MessagingTestAsync(null, body, http, ct));
+        g.MapGet("/clients/{id:long}/messaging", async (long id, PosApi.Features.Notifications.MessagingStore m, CancellationToken ct) =>
+            Results.Ok(new { profile = await m.GetAsync(id, ct) ?? new PosApi.Features.Notifications.MessagingProfile(), hasDefault = await m.GetAsync(0, ct) is not null }));
+        g.MapPut("/clients/{id:long}/messaging", (long id, PosApi.Features.Notifications.MessagingProfile body, PosApi.Features.Notifications.MessagingStore m, ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct) => SaveMessagingAsync(id, body, m, control, user, http, ct));
+        g.MapPost("/clients/{id:long}/messaging/test", async (long id, PosApi.Features.Notifications.TestBody body, ControlStore control, HttpContext http, CancellationToken ct) =>
+        {
+            var client = (await ClientsAsync(control, id, ct)).FirstOrDefault();
+            return client is null ? Results.NotFound() : await MessagingTestAsync(client.Tenant, body, http, ct);
+        });
         g.MapGet("/calendar", CalendarAsync);
     }
 
@@ -824,25 +835,82 @@ public static class AynEndpoints
         finally { TenantContext.Current = null; }
     }
 
+    /* ══════════════════════════════════════ email / SMS accounts per client ══ */
+
+    private static async Task<IResult> SaveMessagingAsync(long tenantId, PosApi.Features.Notifications.MessagingProfile body, PosApi.Features.Notifications.MessagingStore m,
+        ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct)
+    {
+        var useDefault = tenantId != 0 && body.UseDefault;
+        if (!useDefault && body.EmailEnabled)
+        {
+            if (string.IsNullOrWhiteSpace(body.SmtpHost)) return Fail(422, "smtp_host", "Enter the SMTP host, e.g. smtp.resend.com.");
+            if (body.SmtpPort is null or < 1 or > 65535) return Fail(422, "smtp_port", "Enter the SMTP port, e.g. 465.");
+            if (string.IsNullOrWhiteSpace(body.FromEmail) || !body.FromEmail.Contains('@')) return Fail(422, "from_email", "Enter the From address on your verified sending domain.");
+        }
+        if (!useDefault && body.SmsEnabled)
+        {
+            if (body.SmsProvider is not ("taqnyat" or "unifonic" or "msegat")) return Fail(422, "sms_provider", "Choose an SMS provider.");
+            if (string.IsNullOrWhiteSpace(body.SmsSender)) return Fail(422, "sms_sender", "Enter the approved sender name.");
+        }
+        await m.SaveAsync(tenantId, body, user.Username, ct);
+        var audit = await ConsoleEndpoints.Record(control, tenantId == 0 ? null : tenantId, "messaging.save", tenantId == 0 ? "Changed the default email/SMS account" : "Changed the client's email/SMS account",
+            null, useDefault ? "uses the default" : $"email {(body.EmailEnabled ? body.SmtpHost : "off")}, sms {(body.SmsEnabled ? body.SmsProvider : "off")}", null, user, http, ct);
+        return Results.Ok(new { ok = true, audit, profile = await m.GetAsync(tenantId, ct) });
+    }
+
+    private static async Task<IResult> MessagingTestAsync(TenantInfo? tenant, PosApi.Features.Notifications.TestBody body, HttpContext http, CancellationToken ct)
+    {
+        TenantContext.Current = tenant;
+        try
+        {
+            var n = http.RequestServices.GetRequiredService<PosApi.Features.Notifications.Notifier>();
+            var results = new List<object>();
+            if (!string.IsNullOrWhiteSpace(body.Email))
+            {
+                var business = tenant is null ? "Nazad" : await n.BusinessNameAsync(ct);
+                var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Test(business, tenant is null ? "the default account" : "this client's account");
+                var r = await n.EmailAsync("test", body.Email.Trim(), subject, html, "Ayn test", ct);
+                results.Add(new { channel = "email", r.Ok, r.Status, r.Error });
+            }
+            if (!string.IsNullOrWhiteSpace(body.Mobile))
+            {
+                var r = await n.SmsAsync("test", body.Mobile.Trim(), "Test SMS from Nazad / رسالة تجريبية", "Ayn test", ct);
+                results.Add(new { channel = "sms", r.Ok, r.Status, r.Error });
+            }
+            return Results.Ok(results);
+        }
+        finally { TenantContext.Current = null; }
+    }
+
     /* ══════════════════════════════════════ every email / SMS sent by every client ══ */
 
-    private static async Task<IResult> NotificationLogAsync(ControlStore control, IDb db, long? clientId, string? status, int? take, CancellationToken ct)
+    private static async Task<IResult> NotificationLogAsync(ControlStore control, IDb db, long? clientId, string? status, string? channel, int? days, int? take, CancellationToken ct)
     {
         var n = Math.Clamp(take ?? 300, 1, 2000);
+        var since = DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 30, 1, 365));
         var (ok, failed) = await EachAsync(db, await ClientsAsync(control, clientId, ct), (cl, conn) => Rows(db, conn, f =>
-        {
-            var q = f.Query("core.notification_log").OrderByDesc("log_id").Limit(n);
-            return string.IsNullOrWhiteSpace(status) ? q : q.Where("status", status);
-        }, ct), ct);
-        var items = ok.SelectMany(x => x.Value.Select(r => new
+            f.Query("core.notification_log").Where("created_at_utc", ">=", since).OrderByDesc("log_id").Limit(5000), ct), ct);
+        var all = ok.SelectMany(x => x.Value.Select(r => new
         {
             clientId = x.Client.Id.ToString(CultureInfo.InvariantCulture), client = x.Client.Name,
-            channel = r["channel"], @event = r["event"], recipient = r["recipient"], subject = r["subject"], status = r["status"],
-            error = r["error"], reference = r["reference"], providerId = r["provider_id"], at = Dt(r["created_at_utc"]), durationMs = r["duration_ms"],
-        })).OrderByDescending(x => x.at).Take(n).ToList();
+            channel = r["channel"] as string, @event = r["event"] as string, recipient = r["recipient"], subject = r["subject"], status = r["status"] as string,
+            error = r["error"], reference = r["reference"], provider = r["provider"], providerId = r["provider_id"], at = Dt(r["created_at_utc"]), durationMs = r["duration_ms"],
+        })).ToList();
+        object Count(IEnumerable<dynamic> xs) { var l = xs.ToList(); return new { total = l.Count, sent = l.Count(i => i.status == "sent"), failed = l.Count(i => i.status == "failed"), skipped = l.Count(i => i.status == "skipped") }; }
+        var items = all.Where(i => (string.IsNullOrWhiteSpace(status) || i.status == status) && (string.IsNullOrWhiteSpace(channel) || i.channel == channel))
+            .OrderByDescending(x => x.at).Take(n).ToList();
         return Results.Ok(new
         {
-            totals = new { sent = items.Count(i => (string?)i.status == "sent"), failed = items.Count(i => (string?)i.status == "failed"), skipped = items.Count(i => (string?)i.status == "skipped") },
+            days = days ?? 30,
+            totals = new { email = Count(all.Where(i => i.channel == "email")), sms = Count(all.Where(i => i.channel == "sms")), all = Count(all) },
+            /* kept for older screens */
+            sent = all.Count(i => i.status == "sent"),
+            perClient = all.GroupBy(i => (i.clientId, i.client)).Select(g => new
+            {
+                g.Key.clientId, g.Key.client, email = Count(g.Where(i => i.channel == "email")), sms = Count(g.Where(i => i.channel == "sms")),
+                lastAt = g.Max(i => i.at), lastFailure = g.Where(i => i.status == "failed").OrderByDescending(i => i.at).Select(i => i.error).FirstOrDefault(),
+            }).OrderByDescending(x => x.lastAt).ToList(),
+            byEvent = all.GroupBy(i => i.@event).Select(g => new { @event = g.Key, total = g.Count(), failed = g.Count(i => i.status == "failed") }).ToList(),
             items, unreachable = failed,
         });
     }

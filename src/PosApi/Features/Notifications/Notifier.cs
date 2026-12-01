@@ -2,31 +2,38 @@ using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using MailKit.Net.Smtp;
+using MailKit.Security;
+using MimeKit;
 using PosApi.Data;
 using PosApi.Tenancy;
 using SqlKata.Execution;
 
 namespace PosApi.Features.Notifications;
 
-/// <summary>Which messages a business wants, and to whom. Stored per business (core.notification_settings).</summary>
+/// <summary>
+/// What a business wants to receive (set in the POS). The sign-in code is always sent and cannot be switched off;
+/// the email/SMS accounts themselves are set in Ayn.
+/// </summary>
 public sealed record NotificationSettings
 {
-    public bool EmailEnabled { get; init; } = true;
-    public bool SmsEnabled { get; init; }
-    public bool OtpEmail { get; init; } = true;
+    public bool OtpEmail { get; init; } = true;          // always on (enforced on save)
     public bool OtpSms { get; init; }
     public bool ForgotPasswordEmail { get; init; } = true;
     public bool NewOrderEmail { get; init; }
+    public bool NewOrderReceipt { get; init; } = true;  // include the receipt in the new-order email
     public bool NewOrderSms { get; init; }
-    /// <summary>Who gets "new order" messages (owner, manager…). Comma or line separated.</summary>
-    public string NewOrderEmails { get; init; } = "";
-    public string NewOrderMobiles { get; init; } = "";
-    /// <summary>Name shown as the sender, e.g. the restaurant's name.</summary>
-    public string SenderName { get; init; } = "";
-    public string ReplyTo { get; init; } = "";
+    public bool OrderEditedEmail { get; init; }
+    public bool OrderCancelledEmail { get; init; }
+    public bool OrderDeliveredEmail { get; init; }
+    public bool RefundEmail { get; init; }
+    public bool OrderEventsSms { get; init; }
+    /// <summary>Who receives order alerts (owner, manager…). Comma or line separated.</summary>
+    public string AlertEmails { get; init; } = "";
+    public string AlertMobiles { get; init; } = "";
 }
 
-/// <summary>Platform email account (Resend). Lives only in server configuration, never in git.</summary>
+/// <summary>Fallback platform email (Resend HTTP API) used only when Ayn has no SMTP account yet.</summary>
 public sealed class EmailOptions
 {
     public string Provider { get; set; } = "resend";
@@ -39,14 +46,22 @@ public sealed class EmailOptions
 public sealed record SendResult(bool Ok, string Status, string? ProviderId, string? Error);
 
 /// <summary>
-/// Sends email (and, once a provider is chosen, SMS) for a business and writes every attempt to core.notification_log
-/// with its result and reason, so "did the code go out?" always has an answer.
+/// Sends email (SMTP account from Ayn) and SMS (provider from Ayn) for the current business, and writes every
+/// attempt to core.notification_log with its result and reason.
 /// </summary>
-public sealed class Notifier(IDb db, IHttpClientFactory http, Microsoft.Extensions.Options.IOptions<EmailOptions> options, ILogger<Notifier> logger)
+public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore accounts,
+    Microsoft.Extensions.Options.IOptions<EmailOptions> fallback, ILogger<Notifier> logger)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
-    private EmailOptions Mail => options.Value;
-    public bool EmailConfigured => !string.IsNullOrWhiteSpace(Mail.ApiKey) && !string.IsNullOrWhiteSpace(Mail.From);
+
+    public async Task<(bool Email, bool Sms)> ReadyAsync(CancellationToken ct)
+    {
+        var a = await accounts.EffectiveAsync(TenantContext.Current?.Id, ct);
+        var email = a is { Profile.EmailEnabled: true } && !string.IsNullOrWhiteSpace(a.Profile.SmtpHost) && !string.IsNullOrWhiteSpace(a.Profile.FromEmail)
+                    || (!string.IsNullOrWhiteSpace(fallback.Value.ApiKey) && !string.IsNullOrWhiteSpace(fallback.Value.From));
+        var sms = a is { Profile.SmsEnabled: true } && !string.IsNullOrWhiteSpace(a.Profile.SmsProvider) && a.SmsKey is not null;
+        return (email, sms);
+    }
 
     public async Task<NotificationSettings> SettingsAsync(CancellationToken ct)
     {
@@ -55,7 +70,8 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, Microsoft.Extensio
             await using var conn = await db.OpenAsync(ct);
             var json = (await db.Query(conn).Query("core.notification_settings").Where("setting_id", 1).Select("settings_json").GetAsync(cancellationToken: ct))
                 .Cast<IDictionary<string, object?>>().FirstOrDefault()?["settings_json"] as string;
-            return json is null ? new NotificationSettings() : JsonSerializer.Deserialize<NotificationSettings>(json, Json) ?? new NotificationSettings();
+            var s = json is null ? new NotificationSettings() : JsonSerializer.Deserialize<NotificationSettings>(json, Json) ?? new NotificationSettings();
+            return s with { OtpEmail = true };
         }
         catch { return new NotificationSettings(); }
     }
@@ -67,50 +83,179 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, Microsoft.Extensio
         await q.Query("core.notification_settings").Where("setting_id", 1).DeleteAsync(cancellationToken: ct);
         await q.Query("core.notification_settings").InsertAsync(new Dictionary<string, object?>
         {
-            ["setting_id"] = 1, ["settings_json"] = JsonSerializer.Serialize(s, Json), ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = who,
+            ["setting_id"] = 1, ["settings_json"] = JsonSerializer.Serialize(s with { OtpEmail = true }, Json), ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = who,
         }, cancellationToken: ct);
     }
 
-    public async Task<SendResult> EmailAsync(string evt, string to, string subject, string html, string? reference, CancellationToken ct, string? senderName = null)
+    public async Task<string> BusinessNameAsync(CancellationToken ct)
+    {
+        try
+        {
+            await using var conn = await db.OpenAsync(ct);
+            var (en, ar) = await BusinessName.ReadAsync(db, conn, ct);
+            return en ?? ar ?? TenantContext.Current?.Name ?? "Nazad";
+        }
+        catch { return TenantContext.Current?.Name ?? "Nazad"; }
+    }
+
+    /// <summary>Order alerts (new, edited, cancelled, delivered, refund) to the people the business chose.</summary>
+    public async Task OrderAlertAsync(string kind, System.Text.Json.Nodes.JsonObject sale, string? note, CancellationToken ct)
+    {
+        var st = await SettingsAsync(ct);
+        var wanted = kind switch
+        {
+            "new" => st.NewOrderEmail, "edited" => st.OrderEditedEmail, "cancelled" => st.OrderCancelledEmail,
+            "delivered" => st.OrderDeliveredEmail, "refund" => st.RefundEmail, _ => false,
+        };
+        var inv = sale["invoiceNumber"]?.ToString();
+        var business = await BusinessNameAsync(ct);
+        if (wanted)
+        {
+            var (subject, html) = EmailTemplates.Order(business, kind, sale, receipt: kind != "delivered" && (kind != "new" || st.NewOrderReceipt), note);
+            foreach (var to in Split(st.AlertEmails)) await EmailAsync(kind == "new" ? "new_order" : "order_" + kind, to, subject, html, inv, ct);
+        }
+        var smsWanted = kind == "new" ? st.NewOrderSms : st.OrderEventsSms;
+        if (smsWanted)
+        {
+            var total = sale["totalH"] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<double>(out var d) ? d / 100 : 0;
+            var text = $"{business}: {(kind == "new" ? "New order" : "Order " + kind)} #{sale["orderNo"]} · invoice {inv} · SAR {total:0.00}";
+            foreach (var m in Split(st.AlertMobiles)) await SmsAsync(kind == "new" ? "new_order" : "order_" + kind, m, text, inv, ct);
+        }
+    }
+
+    /* ------------------------------------------------------------------ email */
+
+    public async Task<SendResult> EmailAsync(string evt, string to, string subject, string html, string? reference, CancellationToken ct)
     {
         var watch = Stopwatch.StartNew();
+        var a = await accounts.EffectiveAsync(TenantContext.Current?.Id, ct);
         SendResult result;
-        if (!EmailConfigured) result = new(false, "failed", null, "Email is not set up on the server (Email:ApiKey / Email:From missing).");
-        else if (!to.Contains('@')) result = new(false, "failed", null, $"'{to}' is not an email address.");
+        string provider;
+        if (!to.Contains('@')) { result = new(false, "failed", null, $"'{to}' is not an email address."); provider = "-"; }
+        else if (a is { Profile.EmailEnabled: true } && !string.IsNullOrWhiteSpace(a.Profile.SmtpHost))
+        {
+            provider = $"smtp:{a.Profile.SmtpHost} ({a.Source})";
+            result = await SmtpAsync(a, to, subject, html, ct);
+        }
+        else if (!string.IsNullOrWhiteSpace(fallback.Value.ApiKey))
+        {
+            provider = "resend-api";
+            result = await ResendAsync(to, subject, html, ct);
+        }
         else
         {
-            try
-            {
-                var client = http.CreateClient("resend");
-                using var req = new HttpRequestMessage(HttpMethod.Post, Mail.ApiUrl);
-                req.Headers.Authorization = new("Bearer", Mail.ApiKey);
-                var from = $"{(string.IsNullOrWhiteSpace(senderName) ? Mail.FromName : senderName)} <{Mail.From}>";
-                req.Content = JsonContent.Create(new { from, to = new[] { to }, subject, html }, options: Json);
-                using var res = await client.SendAsync(req, ct);
-                var body = await res.Content.ReadAsStringAsync(ct);
-                if (res.IsSuccessStatusCode)
-                {
-                    string? id = null;
-                    try { id = JsonDocument.Parse(body).RootElement.GetProperty("id").GetString(); } catch { }
-                    result = new(true, "sent", id, null);
-                }
-                else result = new(false, "failed", null, $"Resend refused it ({(int)res.StatusCode}): {Trim(body, 600)}");
-            }
-            catch (Exception ex) { result = new(false, "failed", null, $"Could not reach the email service: {ex.Message}"); }
+            provider = "-";
+            result = new(false, "failed", null, a is null ? "No email account is set up in Ayn for this client (or as the default)." : "Email is switched off for this client in Ayn.");
         }
-        await LogAsync("email", evt, to, subject, result, reference, (int)watch.ElapsedMilliseconds, ct);
+        await LogAsync("email", evt, to, subject, result, reference, provider, (int)watch.ElapsedMilliseconds, ct);
         return result;
     }
 
-    /// <summary>SMS: no provider is connected yet, so the attempt is logged as skipped with the reason.</summary>
+    private static async Task<SendResult> SmtpAsync(EffectiveAccount a, string to, string subject, string html, CancellationToken ct)
+    {
+        var p = a.Profile;
+        if (string.IsNullOrWhiteSpace(p.FromEmail)) return new(false, "failed", null, "The From address is missing in Ayn.");
+        try
+        {
+            var msg = new MimeMessage();
+            msg.From.Add(new MailboxAddress(p.FromName ?? "", p.FromEmail));
+            msg.To.Add(MailboxAddress.Parse(to));
+            if (!string.IsNullOrWhiteSpace(p.ReplyTo)) msg.ReplyTo.Add(MailboxAddress.Parse(p.ReplyTo));
+            msg.Subject = subject;
+            msg.Body = new BodyBuilder { HtmlBody = html, TextBody = EmailTemplates.PlainText(html) }.ToMessageBody();
+            using var smtp = new SmtpClient { Timeout = 20000 };
+            var security = p.SmtpSecurity switch { "starttls" => SecureSocketOptions.StartTls, "none" => SecureSocketOptions.None, _ => SecureSocketOptions.SslOnConnect };
+            await smtp.ConnectAsync(p.SmtpHost!, p.SmtpPort ?? 465, security, ct);
+            if (!string.IsNullOrWhiteSpace(p.SmtpUser)) await smtp.AuthenticateAsync(p.SmtpUser, a.SmtpPassword ?? "", ct);
+            var answer = await smtp.SendAsync(msg, ct);
+            await smtp.DisconnectAsync(true, ct);
+            return new(true, "sent", Trim(answer, 120), null);
+        }
+        catch (AuthenticationException ex) { return new(false, "failed", null, $"The email server refused the username or password: {ex.Message}"); }
+        catch (SmtpCommandException ex) { return new(false, "failed", null, $"The email server refused the message ({(int)ex.StatusCode}): {ex.Message}"); }
+        catch (Exception ex) { return new(false, "failed", null, $"Could not send through {p.SmtpHost}:{p.SmtpPort}: {ex.Message}"); }
+    }
+
+    private async Task<SendResult> ResendAsync(string to, string subject, string html, CancellationToken ct)
+    {
+        var f = fallback.Value;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, f.ApiUrl);
+            req.Headers.Authorization = new("Bearer", f.ApiKey);
+            req.Content = JsonContent.Create(new { from = $"{f.FromName} <{f.From}>", to = new[] { to }, subject, html }, options: Json);
+            using var res = await http.CreateClient("resend").SendAsync(req, ct);
+            var body = await res.Content.ReadAsStringAsync(ct);
+            if (!res.IsSuccessStatusCode) return new(false, "failed", null, $"Resend refused it ({(int)res.StatusCode}): {Trim(body, 600)}");
+            string? id = null; try { id = JsonDocument.Parse(body).RootElement.GetProperty("id").GetString(); } catch { }
+            return new(true, "sent", id, null);
+        }
+        catch (Exception ex) { return new(false, "failed", null, $"Could not reach the email service: {ex.Message}"); }
+    }
+
+    /* -------------------------------------------------------------------- sms */
+
     public async Task<SendResult> SmsAsync(string evt, string mobile, string text, string? reference, CancellationToken ct)
     {
-        var result = new SendResult(false, "skipped", null, "No SMS provider is connected yet (choose one, e.g. Unifonic or Taqnyat).");
-        await LogAsync("sms", evt, mobile, Trim(text, 300), result, reference, 0, ct);
+        var watch = Stopwatch.StartNew();
+        var a = await accounts.EffectiveAsync(TenantContext.Current?.Id, ct);
+        var p = a?.Profile;
+        SendResult result;
+        if (p is null || !p.SmsEnabled || string.IsNullOrWhiteSpace(p.SmsProvider) || a!.SmsKey is null)
+            result = new(false, "skipped", null, p is null ? "No SMS account is set up in Ayn for this client (or as the default)." : "SMS is switched off or not fully set up for this client in Ayn.");
+        else result = await ProviderSmsAsync(p, a.SmsKey, Saudi(mobile), text, ct);
+        await LogAsync("sms", evt, mobile, Trim(text, 300), result, reference, p?.SmsProvider, (int)watch.ElapsedMilliseconds, ct);
         return result;
     }
 
-    private async Task LogAsync(string channel, string evt, string to, string? subject, SendResult r, string? reference, int ms, CancellationToken ct)
+    private async Task<SendResult> ProviderSmsAsync(MessagingProfile p, string key, string mobile, string text, CancellationToken ct)
+    {
+        try
+        {
+            var client = http.CreateClient("resend");
+            HttpRequestMessage req;
+            switch (p.SmsProvider)
+            {
+                case "taqnyat":
+                    req = new(HttpMethod.Post, "https://api.taqnyat.sa/v1/messages") { Content = JsonContent.Create(new { recipients = new[] { mobile }, body = text, sender = p.SmsSender }) };
+                    req.Headers.Authorization = new("Bearer", key);
+                    break;
+                case "unifonic":
+                    req = new(HttpMethod.Post, "https://el.cloud.unifonic.com/rest/SMS/messages")
+                    { Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["AppSid"] = key, ["SenderID"] = p.SmsSender ?? "", ["Body"] = text, ["Recipient"] = mobile }) };
+                    break;
+                case "msegat":
+                    req = new(HttpMethod.Post, "https://www.msegat.com/gw/sendsms.php")
+                    { Content = JsonContent.Create(new { userName = p.SmsUser, numbers = mobile, userSender = p.SmsSender, apiKey = key, msg = text }) };
+                    break;
+                default:
+                    return new(false, "failed", null, $"Unknown SMS provider '{p.SmsProvider}'.");
+            }
+            using (req)
+            {
+                using var res = await client.SendAsync(req, ct);
+                var body = await res.Content.ReadAsStringAsync(ct);
+                return res.IsSuccessStatusCode
+                    ? new(true, "sent", Trim(body, 120), null)
+                    : new(false, "failed", null, $"{p.SmsProvider} refused it ({(int)res.StatusCode}): {Trim(body, 600)}");
+            }
+        }
+        catch (Exception ex) { return new(false, "failed", null, $"Could not reach {p.SmsProvider}: {ex.Message}"); }
+    }
+
+    /// <summary>05xxxxxxxx → 9665xxxxxxxx (the format Saudi SMS gateways expect).</summary>
+    public static string Saudi(string m)
+    {
+        var d = new string(m.Where(char.IsDigit).ToArray());
+        if (d.StartsWith("00")) d = d[2..];
+        if (d.StartsWith("05")) d = "966" + d[1..];
+        else if (d.StartsWith("5") && d.Length == 9) d = "966" + d;
+        return d;
+    }
+
+    /* -------------------------------------------------------------------- log */
+
+    private async Task LogAsync(string channel, string evt, string to, string? subject, SendResult r, string? reference, string? provider, int ms, CancellationToken ct)
     {
         try
         {
@@ -118,7 +263,7 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, Microsoft.Extensio
             await db.Query(conn).Query("core.notification_log").InsertAsync(new Dictionary<string, object?>
             {
                 ["channel"] = channel, ["event"] = evt, ["recipient"] = Trim(to, 200), ["subject"] = Trim(subject, 300), ["status"] = r.Status,
-                ["provider"] = channel == "email" ? Mail.Provider : null, ["provider_id"] = r.ProviderId, ["error"] = Trim(r.Error, 2000),
+                ["provider"] = Trim(provider, 30), ["provider_id"] = Trim(r.ProviderId, 120), ["error"] = Trim(r.Error, 2000),
                 ["reference"] = Trim(reference, 100), ["created_at_utc"] = DateTime.UtcNow, ["duration_ms"] = ms,
             }, cancellationToken: ct);
         }
@@ -146,16 +291,5 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, Microsoft.Extensio
     public static IEnumerable<string> Split(string? list) =>
         (list ?? "").Split(new[] { ',', ';', '\n', '\r', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase);
 
-    private static string? Trim(string? s, int n) => s is null ? null : s.Length <= n ? s : s[..n];
-
-    /* ------------------------------------------------------------- the messages (English + Arabic) */
-
-    public static string Wrap(string titleEn, string bodyEn, string titleAr, string bodyAr) =>
-        "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#111\">"
-        + "<h2 style=\"margin:0 0 8px\">" + titleEn + "</h2><div style=\"font-size:15px;line-height:1.6\">" + bodyEn + "</div>"
-        + "<hr style=\"border:none;border-top:1px solid #eee;margin:20px 0\">"
-        + "<div dir=\"rtl\" style=\"text-align:right\"><h2 style=\"margin:0 0 8px\">" + titleAr + "</h2><div style=\"font-size:15px;line-height:1.8\">" + bodyAr + "</div></div>"
-        + "<p style=\"color:#999;font-size:12px;margin-top:24px\">Powered by Nazad</p></div>";
-
-    public static string CodeBox(string code) => $"<div style=\"font-size:30px;letter-spacing:8px;font-weight:700;margin:12px 0\">{code}</div>";
+    internal static string? Trim(string? s, int n) => s is null ? null : s.Length <= n ? s : s[..n];
 }
