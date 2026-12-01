@@ -161,10 +161,13 @@ public static class ConsoleEndpoints
             ["createdOn"] = created.ToString("yyyy-MM-dd"), ["subscriptionEnds"] = ends?.ToString("yyyy-MM-dd"),
             ["daysToRenewal"] = daysToRenewal, ["daysSinceActivity"] = daysSince,
             ["apiErrorRate"] = f?.ApiErrorRate ?? 0, ["paymentOverdue"] = balance > 0, ["balanceH"] = balance,
+            /* Saved by Ayn when the client was set up; a client made another way (sign-up, the server's own business)
+               has none, so each empty part falls back to the business owner's own sign-in record. */
             ["poc"] = new JsonObject
             {
-                ["name"] = r["contact_name"] as string, ["username"] = r["poc_username"] as string, ["mobile"] = r["contact_phone"] as string,
-                ["email"] = r["contact_email"] as string, ["role"] = (r["poc_role"] as string) ?? "Owner", ["status"] = "active",
+                ["name"] = Pick(r["contact_name"], f?.Owner?.Name), ["username"] = Pick(r["poc_username"], f?.Owner?.Username),
+                ["mobile"] = Pick(r["contact_phone"], f?.Owner?.Phone), ["email"] = Pick(r["contact_email"], f?.Owner?.Email),
+                ["role"] = Pick(r["poc_role"], f?.Owner?.Role) ?? "Owner", ["status"] = f?.Owner?.Status ?? "active",
                 ["lastLoginAt"] = f?.LastLoginAt,
             },
             ["paymentMethods"] = new JsonArray(((r["payment_methods"] as string) ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(x => (JsonNode)x!).ToArray()),
@@ -835,4 +838,7 @@ public static class ConsoleEndpoints
     private static IResult NotFound() => Error(404, "not_found", "That client does not exist.", "هذا العميل غير موجود.");
     private static IResult Error(int status, string code, string en, string ar) =>
         Results.Json(new { code, message = en, messageEn = en, messageAr = ar }, statusCode: status);
+
+    private static string? Pick(object? saved, string? fallback) =>
+        saved is string v && !string.IsNullOrWhiteSpace(v) ? v : (string.IsNullOrWhiteSpace(fallback) ? null : fallback);
 }

@@ -75,5 +75,35 @@ public static class BusinessEndpoints
                     email = S(u, "email"), phone = S(u, "phone"), roleId = S(u, "role_id"), status = S(u, "status") }),
             });
         }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
+
+        /* The signed-in person's own name and mobile (Profile page). The sign-in record is what emails, Ayn and other
+           devices show, so a name changed only in the browser came back on the next sign-in. Email is not changed
+           here: it is the sign-in identity and needs a verified change. */
+        app.MapPut("/api/business/me", async (MeBody body, IDb db, ICurrentUser user, CancellationToken ct) =>
+        {
+            var errors = new Dictionary<string, string[]>();
+            var nameEn = (body.NameEn ?? "").Trim();
+            var nameAr = (body.NameAr ?? "").Trim();
+            var phone = (body.Phone ?? "").Trim();
+            if (nameEn.Length == 0 && nameAr.Length == 0) errors["nameEn"] = ["Enter your name."];
+            if (nameEn.Length > 160) errors["nameEn"] = ["Use at most 160 characters."];
+            if (nameAr.Length > 160) errors["nameAr"] = ["Use at most 160 characters."];
+            if (phone.Length > 30) errors["phone"] = ["Use at most 30 characters."];
+            if (!long.TryParse(user.UserId, out var id)) return Results.Unauthorized();
+            if (errors.Count > 0) return Results.ValidationProblem(errors);
+
+            await using var conn = await db.OpenAsync(ct);
+            var n = await db.Query(conn).Query("core.app_user").Where("user_id", id).UpdateAsync(new Dictionary<string, object?>
+            {
+                ["name_en"] = nameEn.Length > 0 ? nameEn : nameAr,
+                ["name_ar"] = nameAr.Length > 0 ? nameAr : nameEn,
+                ["phone"] = phone.Length > 0 ? phone : null,
+                ["updated_at_utc"] = DateTime.UtcNow,
+                ["updated_by"] = user.Username,
+            }, cancellationToken: ct);
+            return n == 0 ? Results.NotFound() : Results.NoContent();
+        }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
     }
+
+    public sealed record MeBody(string? NameEn, string? NameAr, string? Phone);
 }
