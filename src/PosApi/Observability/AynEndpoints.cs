@@ -846,7 +846,14 @@ public static class AynEndpoints
                 .OrderByDesc("occurred_at_utc").Select("api_path", "http_method", "status_code", "error_message", "username", "current_page", "occurred_at_utc").Limit(100), ct),
             messages = await Rows(db, conn, f => f.Query("core.notification_log").Where("created_at_utc", ">=", start).OrderByDesc("created_at_utc")
                 .Select("channel", "event", "recipient", "status", "error", "created_at_utc").Limit(200), ct),
+            sessions = await Rows(db, conn, f => f.Query("sales.restaurant_session").Where(w => w.Where("opened_at_utc", ">=", start).OrWhereNull("closed_at_utc"))
+                .OrderByDesc("opened_at_utc").Select("session_no", "status", "opened_at_utc", "opened_by", "closed_at_utc", "closed_by").Limit(20), ct),
         }, ct);
+        var sessions = ok.SelectMany(x => x.Value.sessions.Select(r => new
+        {
+            clientId = Id(x.Client.Id), client = x.Client.Name, sessionNo = L(r["session_no"]), status = r["status"] as string,
+            openedAt = Dt(r["opened_at_utc"]), openedBy = r["opened_by"] as string, closedAt = Dt(r["closed_at_utc"]), closedBy = r["closed_by"] as string,
+        })).OrderByDescending(r => r.openedAt).ToList();
 
         var feed = new List<(DateTime At, object Row)>();
         var logins = new List<TodayLogin>();
@@ -933,6 +940,7 @@ public static class AynEndpoints
             day = riyadhNow.ToString("yyyy-MM-dd"),
             totals = new { logins = logins.Sum(l => l.Count), people = people.Count, failedLogins, orders, salesH, newUsers, errors, messages, failedMessages, newClients },
             logins = logins.OrderByDescending(l => l.Last).ToList(),
+            sessions,
             feed = feed.OrderByDescending(f => f.At).Take(300).Select(f => f.Row).ToList(),
             unreachable = failed,
         });
