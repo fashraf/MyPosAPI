@@ -175,7 +175,10 @@ public static class AuthEndpoints
         var challenge = await otp.IssueAsync(identifier, "reset", ct, user?.Email, user?.Phone);
         /* No hint whether the account exists: the same answer either way (the email only goes to a real account). */
         var answer = await ChallengeAnswer(challenge, user?.Email, ct);
-        return Results.Ok(user is null ? new { answer.challengeId, answer.expiresAtUtc, answer.devMode, sentTo = (string?)null, delivery = (object?)null } : answer);
+        /* Unknown address: the same fields a real one gets, so the answer cannot be used to test which emails have accounts. */
+        return Results.Ok(user is null
+            ? new ChallengeReply(answer.challengeId, answer.expiresAtUtc, answer.devMode, identifier.Contains('@') ? Mask(identifier) : null, new { status = "sent", error = (string?)null })
+            : answer);
     }
 
     /// <summary>Forgot password, step two: the emailed code plus a new password.</summary>
