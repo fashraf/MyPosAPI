@@ -174,7 +174,7 @@ public static class AuthEndpoints
             return Results.BadRequest(ApiError.Create("identifier_required", "Enter your email or mobile number.", "أدخل بريدك الإلكتروني أو رقم جوالك."));
         await using var connection = await store.OpenAsync(ct);
         var user = await store.FindByIdentifierAsync(connection, identifier, ct);
-        var challenge = await otp.IssueAsync(identifier, "reset", ct, user?.Email);
+        var challenge = await otp.IssueAsync(identifier, "reset", ct, user?.Email, user?.Phone);
         return Results.Ok(new { challengeId = challenge.ChallengeId, expiresAtUtc = challenge.ExpiresAtUtc, devMode = challenge.IsDevCode });
     }
 
@@ -251,7 +251,7 @@ public static class AuthEndpoints
         /*----------------------------------------------- two-step: send a code */
 
         /* The code is emailed only to the person's own address on record, never to whatever was typed. */
-        var challenge = await otp.IssueAsync(identifier, "login", ct, user?.Email);
+        var challenge = await otp.IssueAsync(identifier, "login", ct, user?.Email, user?.Phone);
 
         if (user is null)
         {
