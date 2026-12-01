@@ -150,14 +150,12 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, Microsoft.Extensio
 
     /* ------------------------------------------------------------- the messages (English + Arabic) */
 
-    public static string Wrap(string titleEn, string bodyEn, string titleAr, string bodyAr) => $"""
-        <div style="font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#111">
-          <h2 style="margin:0 0 8px">{titleEn}</h2><div style="font-size:15px;line-height:1.6">{bodyEn}</div>
-          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-          <div dir="rtl" style="text-align:right"><h2 style="margin:0 0 8px">{titleAr}</h2><div style="font-size:15px;line-height:1.8">{bodyAr}</div></div>
-          <p style="color:#999;font-size:12px;margin-top:24px">Powered by Nazad</p>
-        </div>
-        """;
+    public static string Wrap(string titleEn, string bodyEn, string titleAr, string bodyAr) =>
+        "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#111\">"
+        + "<h2 style=\"margin:0 0 8px\">" + titleEn + "</h2><div style=\"font-size:15px;line-height:1.6\">" + bodyEn + "</div>"
+        + "<hr style=\"border:none;border-top:1px solid #eee;margin:20px 0\">"
+        + "<div dir=\"rtl\" style=\"text-align:right\"><h2 style=\"margin:0 0 8px\">" + titleAr + "</h2><div style=\"font-size:15px;line-height:1.8\">" + bodyAr + "</div></div>"
+        + "<p style=\"color:#999;font-size:12px;margin-top:24px\">Powered by Nazad</p></div>";
 
     public static string CodeBox(string code) => $"<div style=\"font-size:30px;letter-spacing:8px;font-weight:700;margin:12px 0\">{code}</div>";
 }
