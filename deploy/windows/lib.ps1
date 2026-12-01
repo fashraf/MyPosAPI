@@ -142,11 +142,11 @@ function Write-ApiConfig($c, [string]$Folder, [string]$Tag) {
     Database__Provider = 'postgres'; ConnectionStrings__PosMain = $cs
     Jwt__SigningKey = $c.jwtSigningKey; Cors__AllowedOrigins__0 = $c.publicUrl
     Auth__LoginMode = 'TwoStep'
-    # Staging only: fixed one-time code (no SMS/e-mail sender yet). Production refuses to start with it.
-    # For now every environment uses the fixed code 1234 (no SMS/e-mail sender yet). Set "fixedOtp": false in
-    # config\mypos.json to turn it off once a sender is connected.
-    Auth__UseFixedDevOtp = $(if ($c.PSObject.Properties['fixedOtp'] -and $c.fixedOtp -eq $false) { 'false' } else { 'true' })
+    # Sign-in codes are real and emailed to the person (the email account is set in Ayn), valid 10 minutes.
+    # The fixed test code 1234 is used only when "fixedOtp": true is set in config\mypos.json (never in production).
+    Auth__UseFixedDevOtp = $(if ($c.environment -ne 'production' -and $c.PSObject.Properties['fixedOtp'] -and $c.fixedOtp -eq $true) { 'true' } else { 'false' })
     Auth__FixedDevOtp = '1234'
+    Auth__OtpValidMinutes = '10'
     # Staging: the QA suite signs in many times from one address.
     RateLimiting__AuthPermitLimit = $(if ($c.environment -eq 'staging') { '60' } else { '10' })
     # Order light (ESP32): device key and poll interval, from config\mypos.json ("orderLightKey", "orderLightPollSeconds").

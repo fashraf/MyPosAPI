@@ -28,7 +28,7 @@ public sealed class AuthOptions
     public LoginMode LoginMode { get; init; } = LoginMode.TwoStep;
 
     public int OtpLength { get; init; } = 4;
-    public int OtpValidMinutes { get; init; } = 5;
+    public int OtpValidMinutes { get; init; } = 10;
     public int OtpMaxAttempts { get; init; } = 5;
     public int MaxFailedLogins { get; init; } = 5;
     public int LockoutMinutes { get; init; } = 15;

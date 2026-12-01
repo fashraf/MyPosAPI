@@ -42,15 +42,12 @@ public static class AdminWriteEndpoints
             .RequireAuthorization()
             .RequireRateLimiting("standard");
 
-        users.MapPost("", (SaveUserRequest r, ISqlConnectionFactory db, ICurrentUser u,
-                           HttpContext h, CancellationToken ct)
-                  => SaveUserAsync(r with { UserId = null }, db, u, h, ct))
+        /* Save a person's sign-in record from the POS Users page (upsert by email; any engine). The old stored-procedure
+           path only worked on SQL Server. */
+        users.MapPost("", PosApi.Features.Access.UserAccountEndpoints.UpsertAsync)
              .RequireAuthorization(PermissionPolicy.For("users.create"));
-
-        users.MapPut("/{userId}", (string userId, SaveUserRequest r,
-                                   ISqlConnectionFactory db, ICurrentUser u,
-                                   HttpContext h, CancellationToken ct)
-                  => SaveUserAsync(r with { UserId = userId }, db, u, h, ct))
+        users.MapPut("/{userId}", (string userId, PosApi.Features.Access.UserAccountEndpoints.UpsertBody body, IDb db, INumberSeries numbers, IServiceProvider services, IPasswordHasher hasher, ICurrentUser u, CancellationToken ct)
+                  => PosApi.Features.Access.UserAccountEndpoints.UpsertAsync(body, db, numbers, services, hasher, u, ct))
              .RequireAuthorization(PermissionPolicy.For("users.edit"));
 
         /*---------------------------------------------------------- company */

@@ -151,7 +151,7 @@ public static class AuthEndpoints
 
         logger.LogInformation("Business registered, owner {UserId}.", userId);
 
-        var challenge = await otp.IssueAsync(request.Owner.Email.Trim(), "register", ct);
+        var challenge = await otp.IssueAsync(request.Owner.Email.Trim(), "register", ct, request.Owner.Email.Trim());
 
         return Results.Ok(new
         {

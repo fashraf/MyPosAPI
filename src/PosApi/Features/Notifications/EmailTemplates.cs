@@ -18,32 +18,48 @@ public static class EmailTemplates
     private static string Sar(long h) => (h / 100m).ToString("#,0.00", CultureInfo.InvariantCulture);
 
     /// <summary>The frame every email shares.</summary>
-    public static string Frame(string business, string titleAr, string titleEn, string bodyAr, string bodyEn, string? middle = null) =>
+    public static string Frame(string business, string titleAr, string titleEn, string bodyAr, string bodyEn, string? middle = null, string? preheader = null) =>
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"></head>"
         + "<body style=\"margin:0;padding:0;background:#f3f4f6;font-family:Segoe UI,Tahoma,Arial,sans-serif;color:" + Ink + "\">"
+        /* The line inbox lists show next to the subject. */
+        + (preheader is null ? "" : "<div style=\"display:none;max-height:0;overflow:hidden;opacity:0\">" + E(preheader) + "</div>")
         + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#f3f4f6;padding:24px 12px\"><tr><td align=\"center\">"
         + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:560px;background:#ffffff;border:1px solid " + Line + ";border-radius:12px;overflow:hidden\">"
         + "<tr><td style=\"background:" + Brand + ";padding:16px 24px;color:#ffffff;font-size:16px;font-weight:600\">" + E(business) + "</td></tr>"
+        /* A sign-in code comes first, right under the business name: nothing to scroll past while someone waits. */
+        + (middle is not null && preheader is not null ? "<tr><td style=\"padding:22px 24px 6px\">" + middle + "</td></tr>" : "")
         + "<tr><td dir=\"rtl\" style=\"padding:24px 24px 8px;text-align:right\"><div style=\"font-size:20px;font-weight:700;margin-bottom:6px\">" + titleAr + "</div>"
         + "<div style=\"font-size:15px;line-height:1.8;color:" + Ink + "\">" + bodyAr + "</div></td></tr>"
-        + (middle is null ? "" : "<tr><td style=\"padding:8px 24px\">" + middle + "</td></tr>")
+        + (middle is null || preheader is not null ? "" : "<tr><td style=\"padding:8px 24px\">" + middle + "</td></tr>")
         + "<tr><td dir=\"ltr\" style=\"padding:8px 24px 24px;text-align:left;border-top:1px solid " + Line + "\"><div style=\"font-size:18px;font-weight:700;margin:14px 0 6px\">" + titleEn + "</div>"
         + "<div style=\"font-size:14px;line-height:1.7;color:" + Ink + "\">" + bodyEn + "</div></td></tr>"
-        + "<tr><td style=\"background:" + Soft + ";padding:12px 24px;font-size:12px;color:" + Quiet + ";text-align:center\">Powered by Nazad · مدعوم من نزاد</td></tr>"
+        + "<tr><td style=\"background:" + Soft + ";padding:14px 24px;font-size:12px;color:" + Quiet + ";text-align:center\">" + E(business) + "<br><a href=\"https://nazadapp.com\" style=\"color:" + Quiet + ";text-decoration:none\">Powered by <b>Nazad</b> · مقدم من نزاد</a></td></tr>"
         + "</table></td></tr></table></body></html>";
 
-    /// <summary>A big code in a box, easy to read and to copy (one tap selects it).</summary>
+    /// <summary>A big code in a box, easy to read and to copy: one tap selects exactly the digits (no spaces in the
+    /// text itself; the gaps are only letter spacing), and the code is also the first word of the subject line, which is
+    /// what phones offer to copy or autofill.</summary>
     public static string CodeBox(string code) =>
-        "<div style=\"text-align:center;margin:8px 0\"><span style=\"display:inline-block;font-family:Consolas,Menlo,monospace;font-size:34px;font-weight:700;letter-spacing:10px;"
-        + "padding:14px 22px;border:1px dashed #9ca3af;border-radius:10px;background:" + Soft + ";user-select:all;-webkit-user-select:all\">" + E(code) + "</span></div>";
+        "<div style=\"text-align:center;margin:8px 0\"><span style=\"display:inline-block;font-family:Consolas,Menlo,monospace;font-size:36px;font-weight:700;letter-spacing:8px;"
+        + "padding:14px 18px 14px 26px;border:1px dashed #9ca3af;border-radius:10px;background:" + Soft + ";color:" + Ink + ";user-select:all;-webkit-user-select:all\">" + E(code) + "</span>"
+        + "<div style=\"font-size:12px;color:" + Quiet + ";margin-top:6px\">اضغط على الرمز لتحديده ونسخه · Tap the code to select and copy it</div></div>";
 
-    public static (string Subject, string Html) Otp(string business, string code, int minutes, bool reset) => reset
-        ? ($"{code} is your password reset code · {business}",
-           Frame(business, "رمز إعادة تعيين كلمة المرور", "Password reset code",
-               $"استخدم الرمز التالي لتعيين كلمة مرور جديدة. صالح لمدة {minutes} دقائق.", $"Use this code to set a new password. It expires in {minutes} minutes. If you did not ask for it, ignore this email.", CodeBox(code)))
-        : ($"{code} is your sign-in code · {business}",
-           Frame(business, "رمز الدخول", "Your sign-in code",
-               $"استخدم الرمز التالي لتسجيل الدخول. صالح لمدة {minutes} دقائق. لا تشاركه مع أحد.", $"Use this code to sign in. It expires in {minutes} minutes. Never share it with anyone.", CodeBox(code)));
+    public static (string Subject, string Html) Otp(string business, string code, int minutes, bool reset, DateTime? expiresAtUtc = null)
+    {
+        /* Riyadh time for "valid until". */
+        var until = expiresAtUtc is null ? "" : expiresAtUtc.Value.AddHours(3).ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+        var untilAr = until.Length > 0 ? $" (حتى {until})" : "";
+        var untilEn = until.Length > 0 ? $" (until {until} Riyadh time)" : "";
+        return reset
+            ? ($"{code} is your password reset code · {business}",
+               Frame(business, "رمز إعادة تعيين كلمة المرور", "Password reset code",
+                   $"استخدم هذا الرمز لتعيين كلمة مرور جديدة لحسابك في <b>{E(business)}</b>. صالح لمدة {minutes} دقائق{untilAr}.",
+                   $"Use this code to set a new password for your <b>{E(business)}</b> account. It expires in {minutes} minutes{untilEn}. If you did not ask for it, ignore this email.", CodeBox(code), $"{code} · {business}"))
+            : ($"{code} is your sign-in code · {business}",
+               Frame(business, "رمز الدخول", "Your sign-in code",
+                   $"استخدم هذا الرمز لتسجيل الدخول إلى <b>{E(business)}</b>. صالح لمدة {minutes} دقائق{untilAr}. لا تشاركه مع أحد.",
+                   $"Use this code to sign in to <b>{E(business)}</b>. It expires in {minutes} minutes{untilEn}. Never share it with anyone.", CodeBox(code), $"{code} · {business}"));
+    }
 
     public static (string Subject, string Html) Test(string business, string account) =>
         ($"Test email · {business}", Frame(business, "البريد يعمل", "Email is working",
