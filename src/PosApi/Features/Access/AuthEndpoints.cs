@@ -91,6 +91,8 @@ public static class AuthEndpoints
         RegisterRequest request,
         IAuthStore store,
         IOtpService otp,
+        IDb db,
+        IPasswordHasher hasher,
         ILogger<Program> logger,
         CancellationToken ct)
     {
@@ -150,17 +152,13 @@ public static class AuthEndpoints
         }
 
         logger.LogInformation("Business registered, owner {UserId}.", userId);
+        /* The password chosen on the sign-up form (it was accepted but never saved, so nobody could sign in with it). */
+        await UserAccountEndpoints.SetPasswordAsync(db, request.Owner.Email, request.Owner.Password, hasher, ct);
 
         var challenge = await otp.IssueAsync(request.Owner.Email.Trim(), "register", ct, request.Owner.Email.Trim());
 
-        return Results.Ok(new
-        {
-            userId,
-            branchId,
-            challengeId = challenge.ChallengeId,
-            expiresAtUtc = challenge.ExpiresAtUtc,
-            devMode = challenge.IsDevCode
-        });
+        var reply = await ChallengeAnswer(challenge, request.Owner.Email.Trim(), ct);
+        return Results.Ok(new { userId, branchId, reply.challengeId, reply.expiresAtUtc, reply.devMode, reply.sentTo, reply.delivery });
     }
 
     /// <summary>
@@ -175,7 +173,9 @@ public static class AuthEndpoints
         await using var connection = await store.OpenAsync(ct);
         var user = await store.FindByIdentifierAsync(connection, identifier, ct);
         var challenge = await otp.IssueAsync(identifier, "reset", ct, user?.Email, user?.Phone);
-        return Results.Ok(new { challengeId = challenge.ChallengeId, expiresAtUtc = challenge.ExpiresAtUtc, devMode = challenge.IsDevCode });
+        /* No hint whether the account exists: the same answer either way (the email only goes to a real account). */
+        var answer = await ChallengeAnswer(challenge, user?.Email, ct);
+        return Results.Ok(user is null ? new { answer.challengeId, answer.expiresAtUtc, answer.devMode, sentTo = (string?)null, delivery = (object?)null } : answer);
     }
 
     /// <summary>Forgot password, step two: the emailed code plus a new password.</summary>
@@ -250,20 +250,27 @@ public static class AuthEndpoints
 
         /*----------------------------------------------- two-step: send a code */
 
-        /* The code is emailed only to the person's own address on record, never to whatever was typed. */
-        var challenge = await otp.IssueAsync(identifier, "login", ct, user?.Email, user?.Phone);
-
-        if (user is null)
+        /* Step one checks the password; only then is a code emailed. (Before, the password was not checked at all
+           in two-step mode, so the emailed code was the only factor.) One message for "no such account", "no password
+           set" and "wrong password" alike. */
+        if (string.IsNullOrWhiteSpace(request.Password))
+            return Results.BadRequest(ApiError.Create("password_required", "Enter your password.", "أدخل كلمة المرور."));
+        /* No separate "no password yet" answer: it would tell strangers which emails have accounts. The message below says what to do. */
+        if (user is null || string.IsNullOrWhiteSpace(user.PasswordHash) || string.IsNullOrWhiteSpace(user.PasswordSalt)
+            || !hasher.Verify(request.Password, user.PasswordHash, user.PasswordSalt))
         {
-            logger.LogInformation("OTP requested for an unknown identifier.");
+            if (user is null || string.IsNullOrWhiteSpace(user.PasswordHash))
+                hasher.Verify(request.Password, "pbkdf2$210000$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "AAAAAAAAAAAAAAAAAAAAAA==");
+            logger.LogInformation("Failed sign-in (step one) for {Identifier}.", identifier);
+            return Results.Json(ApiError.Create("invalid_credentials",
+                "That email or password is not correct. If you never set a password, use Forgot password.",
+                "البريد الإلكتروني أو كلمة المرور غير صحيحة. إن لم تعيّن كلمة مرور من قبل، استخدم نسيت كلمة المرور."), statusCode: 401);
         }
+        if (RejectIfUnusable(user) is { } unusable) return unusable;
 
-        return Results.Ok(new
-        {
-            challengeId = challenge.ChallengeId,
-            expiresAtUtc = challenge.ExpiresAtUtc,
-            devMode = challenge.IsDevCode
-        });
+        /* The code is emailed only to the person's own address on record, never to whatever was typed. */
+        var challenge = await otp.IssueAsync(identifier, "login", ct, user.Email, user.Phone);
+        return Results.Ok(await ChallengeAnswer(challenge, user.Email, ct));
     }
 
     /// <summary>
@@ -347,6 +354,7 @@ public static class AuthEndpoints
         IJwtTokenService tokens,
         LicenseGuard licenseGuard,
         IOptions<AuthOptions> authOptions,
+        HttpContext http,
         CancellationToken ct)
     {
         var result = await otp.VerifyAsync(request.ChallengeId, request.Code, ct);
@@ -376,6 +384,8 @@ public static class AuthEndpoints
         if (identifier is null) return Results.Unauthorized();
 
         var user = await store.FindByIdentifierAsync(connection, identifier, ct);
+        /* The code step has no name in the request: record who it was, so the audit trail and Ayn say who signed in. */
+        if (http is not null) http.Items["TypedName"] = user?.Email ?? identifier;
 
         if (user is null) return Results.Unauthorized();
 
@@ -550,5 +560,34 @@ public static class AuthEndpoints
         return Results.Ok(new UserSummary(
             user.UserId, user.Username, user.NameAr, user.NameEn, user.RoleId,
             current.Permissions.ToList(), current.BranchIds.ToList()));
+    }
+
+    /// <summary>
+    /// The answer to "send me a code": the challenge, where it went (masked), and the email result if the mail server
+    /// answered within 4 seconds ("sent", or "failed" with the reason; "sending" if it is still on its way).
+    /// </summary>
+    private static async Task<ChallengeReply> ChallengeAnswer(OtpChallenge challenge, string? email, CancellationToken ct = default)
+    {
+        object? delivery = null;
+        if (challenge.Delivery is { } d)
+        {
+            var finished = await Task.WhenAny(d, Task.Delay(TimeSpan.FromSeconds(4), ct)) == d;
+            var r = finished ? await d : null;
+            delivery = !finished ? new { status = "sending", error = (string?)null }
+                : r is null ? new { status = "skipped", error = (string?)"No email was sent for this code." }
+                : new { status = r.Ok ? "sent" : "failed", error = r.Ok ? null : r.Error };
+        }
+        return new ChallengeReply(challenge.ChallengeId, challenge.ExpiresAtUtc, challenge.IsDevCode, Mask(email), delivery);
+    }
+
+    private sealed record ChallengeReply(string challengeId, DateTime expiresAtUtc, bool devMode, string? sentTo, object? delivery);
+
+    /// <summary>"khalid@najd.sa" → "kh•••@najd.sa".</summary>
+    private static string? Mask(string? email)
+    {
+        if (string.IsNullOrWhiteSpace(email) || !email.Contains('@')) return null;
+        var at = email.IndexOf('@');
+        var head = email[..at];
+        return (head.Length <= 2 ? head[..1] : head[..2]) + "•••" + email[at..];
     }
 }

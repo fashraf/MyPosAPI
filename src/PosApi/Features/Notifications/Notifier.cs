@@ -50,8 +50,10 @@ public sealed record SendResult(bool Ok, string Status, string? ProviderId, stri
 /// attempt to core.notification_log with its result and reason.
 /// </summary>
 public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore accounts,
-    Microsoft.Extensions.Options.IOptions<EmailOptions> fallback, ILogger<Notifier> logger)
+    Microsoft.Extensions.Options.IOptions<EmailOptions> fallback, ILogger<Notifier> logger, IServiceProvider services)
 {
+    private PosApi.Observability.ErrorLog? errors => services.GetService<PosApi.Observability.ErrorLog>();
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 
     public async Task<(bool Email, bool Sms)> ReadyAsync(CancellationToken ct)
@@ -260,6 +262,10 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
 
     /* -------------------------------------------------------------------- log */
 
+    /// <summary>Write a message-log row for a send that failed before reaching a provider.</summary>
+    public Task RecordAsync(string channel, string evt, string to, string? subject, SendResult r, string? reference) =>
+        LogAsync(channel, evt, to, subject, r, reference, "-", 0, CancellationToken.None);
+
     private async Task LogAsync(string channel, string evt, string to, string? subject, SendResult r, string? reference, string? provider, int ms, CancellationToken ct)
     {
         try
@@ -272,7 +278,12 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
                 ["reference"] = Trim(reference, 100), ["created_at_utc"] = DateTime.UtcNow, ["duration_ms"] = ms,
             }, cancellationToken: ct);
         }
-        catch (Exception ex) { logger.LogWarning(ex, "Could not write the notification log"); }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not write the notification log");
+            /* Visible in Ayn → Errors, since the message log itself could not take it. */
+            errors?.Report(new PosApi.Observability.ErrorReport("backend", "api", $"Message log write failed: {ex.Message}", $"{channel} {evt} to {to}: {r.Status} {r.Error}", TenantId: TenantContext.Current?.Id));
+        }
         if (!r.Ok) logger.LogWarning("{Channel} {Event} to {To} {Status}: {Error}", channel, evt, to, r.Status, r.Error);
     }
 
@@ -284,6 +295,7 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
            which used to make a background email fail silently whenever it started a moment after the response. */
         var factory = services.GetRequiredService<IServiceScopeFactory>();
         var log = services.GetService<ILoggerFactory>()?.CreateLogger("Notifier");
+        var errorLog = services.GetService<PosApi.Observability.ErrorLog>();
         _ = Task.Run(async () =>
         {
             TenantContext.Current = tenant;
@@ -292,7 +304,11 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
                 using var scope = factory.CreateScope();
                 await work(scope.ServiceProvider.GetRequiredService<Notifier>());
             }
-            catch (Exception ex) { log?.LogWarning(ex, "A background email/SMS could not be sent."); }
+            catch (Exception ex)
+            {
+                log?.LogWarning(ex, "A background email/SMS could not be sent.");
+                errorLog?.Report(new PosApi.Observability.ErrorReport("backend", "api", $"Background email/SMS failed: {ex.Message}", ex.ToString()[..Math.Min(ex.ToString().Length, 2000)], TenantId: tenant?.Id));
+            }
             finally { TenantContext.Current = null; }
         });
     }
