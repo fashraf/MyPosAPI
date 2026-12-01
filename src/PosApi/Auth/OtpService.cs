@@ -32,6 +32,7 @@ public sealed class OtpService : IOtpService
     private readonly IHostEnvironment _environment;
     private readonly ILogger<OtpService> _logger;
     private readonly PosApi.Features.Notifications.Notifier? _notifier;
+    private readonly IServiceProvider? _services;
 
     public OtpService(
         PosApi.Data.IDb db,
@@ -39,9 +40,11 @@ public sealed class OtpService : IOtpService
         IOptions<AuthOptions> options,
         IHostEnvironment environment,
         ILogger<OtpService> logger,
-        PosApi.Features.Notifications.Notifier? notifier = null)
+        PosApi.Features.Notifications.Notifier? notifier = null,
+        IServiceProvider? services = null)
     {
         _notifier = notifier;
+        _services = services;
         _db = db;
         _hasher = hasher;
         _options = options.Value;
@@ -92,24 +95,31 @@ public sealed class OtpService : IOtpService
         {
             // The code itself is never logged.
             _logger.LogInformation("OTP issued for {Identifier}, purpose {Purpose}.", identifier, purpose);
-            if (!string.IsNullOrWhiteSpace(emailTo) && _notifier is not null)
+            /* Sent in the background: the sign-in screen moves to "enter the code" at once while the email (and SMS)
+               go out in parallel, instead of waiting for the mail server first. */
+            if ((!string.IsNullOrWhiteSpace(emailTo) || !string.IsNullOrWhiteSpace(smsTo)) && _services is not null)
             {
-                /* The sign-in code is always sent; the reset code follows the business's choice. */
-                var settings = await _notifier.SettingsAsync(ct);
-                if (purpose != "reset" || settings.ForgotPasswordEmail)
+                var minutes = _options.OtpValidMinutes;
+                var until = expiresAt;
+                PosApi.Features.Notifications.Notifier.InBackground(_services, async notifier =>
                 {
-                    var business = await _notifier.BusinessNameAsync(ct);
-                    var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Otp(business, code, _options.OtpValidMinutes, purpose == "reset");
-                    await _notifier.EmailAsync(purpose == "reset" ? "forgot_password" : "otp", emailTo, subject, html, identifier, ct);
-                }
-                /* The same code by SMS to the person's own mobile, when the business keeps "code by SMS" on (default)
-                   and an SMS account is set in Ayn; without one the attempt is logged as skipped. */
-                if (!string.IsNullOrWhiteSpace(smsTo) && settings.OtpSms && purpose != "register")
-                {
-                    var business = await _notifier.BusinessNameAsync(ct);
-                    var text = $"{business}: {code} is your {(purpose == "reset" ? "password reset" : "sign-in")} code. Valid {_options.OtpValidMinutes} min. / رمز التحقق: {code}";
-                    await _notifier.SmsAsync(purpose == "reset" ? "forgot_password" : "otp", smsTo, text, identifier, ct);
-                }
+                    var settings = await notifier.SettingsAsync(CancellationToken.None);
+                    var business = await notifier.BusinessNameAsync(CancellationToken.None);
+                    var tasks = new List<Task>();
+                    /* The sign-in code is always sent; the reset code follows the business's choice. */
+                    if (!string.IsNullOrWhiteSpace(emailTo) && (purpose != "reset" || settings.ForgotPasswordEmail))
+                    {
+                        var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Otp(business, code, minutes, purpose == "reset", until);
+                        tasks.Add(notifier.EmailAsync(purpose == "reset" ? "forgot_password" : "otp", emailTo!, subject, html, identifier, CancellationToken.None));
+                    }
+                    /* The same code by SMS to the person's own mobile when "code by SMS" is on and an SMS account is set. */
+                    if (!string.IsNullOrWhiteSpace(smsTo) && settings.OtpSms && purpose != "register")
+                    {
+                        var text = $"{business}: {code} is your {(purpose == "reset" ? "password reset" : "sign-in")} code. Valid {minutes} min. / رمز التحقق: {code}";
+                        tasks.Add(notifier.SmsAsync(purpose == "reset" ? "forgot_password" : "otp", smsTo!, text, identifier, CancellationToken.None));
+                    }
+                    await Task.WhenAll(tasks);
+                });
             }
         }
 

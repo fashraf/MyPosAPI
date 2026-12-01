@@ -280,15 +280,19 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
     public static void InBackground(IServiceProvider services, Func<Notifier, Task> work)
     {
         var tenant = TenantContext.Current;
+        /* The app-wide scope factory, taken now: the request's own services are disposed when the response is sent,
+           which used to make a background email fail silently whenever it started a moment after the response. */
+        var factory = services.GetRequiredService<IServiceScopeFactory>();
+        var log = services.GetService<ILoggerFactory>()?.CreateLogger("Notifier");
         _ = Task.Run(async () =>
         {
             TenantContext.Current = tenant;
             try
             {
-                using var scope = services.CreateScope();
+                using var scope = factory.CreateScope();
                 await work(scope.ServiceProvider.GetRequiredService<Notifier>());
             }
-            catch { /* logged inside */ }
+            catch (Exception ex) { log?.LogWarning(ex, "A background email/SMS could not be sent."); }
             finally { TenantContext.Current = null; }
         });
     }
