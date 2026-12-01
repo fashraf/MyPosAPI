@@ -556,6 +556,13 @@ public static class ConsoleEndpoints
         var owner = await SuperAdminEndpoints.CreateOwnerAsync(control, store, db, user, id, new SuperAdminEndpoints.OwnerBody(
             S("companyNameAr") is { Length: > 0 } nar ? nar : name, name, S("city"), S("cr"), S("vat"), S("adminName"), S("adminEmail"), S("adminPhone")), ct);
         if (owner.Error is not null) return owner.Error;
+        /* The admin's password from the new-client form (it was never saved, so the owner could not sign in with it). */
+        if (S("adminPassword") is { Length: >= 8 } adminPassword)
+        {
+            TenantContext.Current = tenant;
+            try { await PosApi.Features.Access.UserAccountEndpoints.SetPasswordAsync(db, S("adminEmail"), adminPassword, http.RequestServices.GetRequiredService<PosApi.Auth.IPasswordHasher>(), ct); }
+            finally { TenantContext.Current = null; }
+        }
         if (S("branchName") is { Length: > 0 } branchName)
         {
             TenantContext.Current = tenant;

@@ -303,17 +303,56 @@ public static partial class ObservabilityEndpoints
     private static async Task<IResult> ClientActivityAsync(ControlStore control, IDb db, long? clientId, int? take, CancellationToken ct)
     {
         var limit = Math.Clamp(take ?? 60, 1, 500);
+        /* What people did, not what the app does by itself: no reads, no background syncing (shared data, device
+           health, token refresh), and a sign-in counts once, when the code is accepted (not the password step). */
         var (ok, failed) = await EachAsync(db, await ClientsAsync(control, clientId, ct), (cl, conn) => Rows(db, conn, f => f.Query("audit.audit_entry")
-            .WhereNotIn("action", new[] { "view", "read" })
-            .Select("username", "role_id", "action", "module", "entity_type", "entity_id", "current_page", "result", "error_message", "ip_address", "occurred_at_utc")
+            .WhereNotIn("action", new[] { "view", "read", "VIEW", "READ" })
+            .WhereNotLike("api_path", "/api/store/%")
+            .WhereNotIn("api_path", new[] { "/api/auth/refresh", "/api/devices/health", "/api/telemetry", "/api/auth/logout" })
+            .WhereNot(w => w.Where("api_path", "/api/auth/login").Where("action", "LOGIN"))
+            .WhereNot(w => w.Where("status_code", 405))
+            .Select("username", "role_id", "action", "module", "entity_type", "entity_id", "current_page", "result", "error_message", "ip_address", "occurred_at_utc", "api_path")
             .OrderByDesc("audit_id").Limit(limit), ct), ct);
         var items = ok.SelectMany(x => x.Value.Select(a => new
         {
             at = Dt(a["occurred_at_utc"]), client = x.Client.Name, clientId = x.Client.Id.ToString(CultureInfo.InvariantCulture), user = a["username"] as string,
             role = a["role_id"] as string, action = (string)a["action"]!, module = (string)a["module"]!, entity = a["entity_type"] as string, entityId = a["entity_id"] as string,
             page = a["current_page"] as string, result = (string)a["result"]!, error = a["error_message"] as string, ip = a["ip_address"] as string,
+            what = Describe((string)a["action"]!, (string)a["module"]!, a["api_path"] as string, a["entity_id"] as string, (string)a["result"]!),
         })).OrderByDescending(x => x.at).Take(limit);
         return Results.Ok(new { items, unreachable = failed });
+    }
+
+    /// <summary>What happened, in plain words, from the audit row itself (nothing guessed).</summary>
+    internal static string Describe(string action, string module, string? path, string? entityId, string result)
+    {
+        var p = (path ?? "").ToLowerInvariant();
+        var a = action.ToUpperInvariant();
+        var label = (a, module.ToLowerInvariant()) switch
+        {
+            ("LOGIN", _) => "Signed in",
+            ("LOGIN_FAILED", _) when p.EndsWith("/verify") => "Wrong sign-in code",
+            ("LOGIN_FAILED", _) => "Wrong email or password",
+            ("LOGOUT", _) => "Signed out",
+            (_, "auth") when p.EndsWith("/forgot-password") => "Asked for a password reset",
+            (_, "auth") when p.EndsWith("/reset-password") => "Set a new password",
+            (_, "auth") when p.EndsWith("/register") => "Registered a business",
+            ("PAYMENT", _) or ("CREATE", "sales") => "Sale" + (entityId is { Length: > 0 } ? $" #{entityId}" : ""),
+            ("VOID", _) => "Voided sale" + (entityId is { Length: > 0 } ? $" #{entityId}" : ""),
+            ("REFUND", _) => "Refund" + (entityId is { Length: > 0 } ? $" #{entityId}" : ""),
+            ("CREATE", "users") => "Added a user",
+            ("UPDATE", "users") => "Changed a user",
+            ("DELETE", "users") => "Removed a user",
+            ("CREATE", "catalog") => "Added an item",
+            ("UPDATE", "catalog") => "Changed an item",
+            ("DELETE", "catalog") => "Removed an item",
+            ("UPDATE", "business") when p.EndsWith("/logo") => "Changed the logo",
+            ("UPDATE", "business") => "Changed business details",
+            (_, "notifications") when p.EndsWith("/test") => "Sent a test message",
+            ("UPDATE", "notifications") => "Changed message settings",
+            _ => $"{char.ToUpperInvariant(a[0])}{a[1..].ToLowerInvariant().Replace('_', ' ')} · {module}",
+        };
+        return result == "success" || a == "LOGIN_FAILED" ? label : $"{label} (failed)";
     }
 
     private static async Task<IResult> LoginsAsync(ControlStore control, IDb db, long? clientId, int? days, CancellationToken ct)
@@ -467,8 +506,10 @@ public static partial class ObservabilityEndpoints
     {
         /* The code step (/api/auth/verify) is recorded before anyone is signed in, so it has no name; the password step
            just before it names the person. Rows without a name only showed "Name not recorded". */
+        /* A sign-in is the code step succeeding (/api/auth/verify); a failure is a wrong password or a wrong code. */
         var rows = await Rows(db, conn, f => f.Query("audit.audit_entry").WhereIn("action", new[] { "LOGIN", "LOGIN_FAILED" }).Where("occurred_at_utc", ">=", since)
             .WhereNotNull("username")
+            .Where(w => w.Where("action", "LOGIN_FAILED").OrWhere("api_path", "/api/auth/verify"))
             .Select("username", "action", "ip_address", "user_agent", "error_message", "occurred_at_utc").OrderByDesc("audit_id").Limit(take), ct);
         return rows.Select(r => (IDictionary<string, object?>)new Dictionary<string, object?>
         {

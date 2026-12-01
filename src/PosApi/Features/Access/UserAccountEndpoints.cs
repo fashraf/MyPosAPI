@@ -109,4 +109,14 @@ public static class UserAccountEndpoints
         }, ct);
         return result;
     }
+
+    /// <summary>Save a person's password (sign-up, a new client from Ayn). Called inside the client's own database.</summary>
+    public static async Task SetPasswordAsync(IDb db, string email, string? password, IPasswordHasher hasher, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(password) || password.Length < 8) return;
+        var (hash, salt) = hasher.Hash(password);
+        await using var conn = await db.OpenAsync(ct);
+        await db.Query(conn).Query("core.app_user").WhereRaw("LOWER(email) = ?", email.Trim().ToLowerInvariant())
+            .UpdateAsync(new Dictionary<string, object?> { ["password_hash"] = hash, ["password_salt"] = salt, ["updated_at_utc"] = DateTime.UtcNow }, cancellationToken: ct);
+    }
 }

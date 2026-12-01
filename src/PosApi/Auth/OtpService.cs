@@ -5,7 +5,11 @@ using PosApi.Data;
 
 namespace PosApi.Auth;
 
-public sealed record OtpChallenge(string ChallengeId, DateTime ExpiresAtUtc, bool IsDevCode);
+public sealed record OtpChallenge(string ChallengeId, DateTime ExpiresAtUtc, bool IsDevCode)
+{
+    /// <summary>The email send, running on its own: finished = the mail server's answer (sent or why not).</summary>
+    public Task<PosApi.Features.Notifications.SendResult?>? Delivery { get; init; }
+}
 
 public enum OtpResult { Valid, Invalid, Expired, TooManyAttempts, NotFound }
 
@@ -59,6 +63,7 @@ public sealed class OtpService : IOtpService
     public async Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null, string? smsTo = null)
     {
         var code = UseDevCode ? _options.FixedDevOtp : GenerateCode(_options.OtpLength);
+        Task<PosApi.Features.Notifications.SendResult?>? delivery = null;
         var (hash, salt) = _hasher.Hash(code);
 
         var challengeId = Guid.NewGuid().ToString("N");
@@ -101,29 +106,45 @@ public sealed class OtpService : IOtpService
             {
                 var minutes = _options.OtpValidMinutes;
                 var until = expiresAt;
+                var done = new TaskCompletionSource<PosApi.Features.Notifications.SendResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                delivery = done.Task;
                 PosApi.Features.Notifications.Notifier.InBackground(_services, async notifier =>
                 {
-                    var settings = await notifier.SettingsAsync(CancellationToken.None);
-                    var business = await notifier.BusinessNameAsync(CancellationToken.None);
-                    var tasks = new List<Task>();
-                    /* The sign-in code is always sent; the reset code follows the business's choice. */
-                    if (!string.IsNullOrWhiteSpace(emailTo) && (purpose != "reset" || settings.ForgotPasswordEmail))
+                    try
                     {
-                        var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Otp(business, code, minutes, purpose == "reset", until);
-                        tasks.Add(notifier.EmailAsync(purpose == "reset" ? "forgot_password" : "otp", emailTo!, subject, html, identifier, CancellationToken.None));
+                        var settings = await notifier.SettingsAsync(CancellationToken.None);
+                        var business = await notifier.BusinessNameAsync(CancellationToken.None);
+                        Task<PosApi.Features.Notifications.SendResult>? email = null;
+                        /* The sign-in code is always sent; the reset code follows the business's choice. */
+                        if (!string.IsNullOrWhiteSpace(emailTo) && (purpose != "reset" || settings.ForgotPasswordEmail))
+                        {
+                            var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Otp(business, code, minutes, purpose == "reset", until);
+                            email = notifier.EmailAsync(purpose == "reset" ? "forgot_password" : "otp", emailTo!, subject, html, identifier, CancellationToken.None);
+                        }
+                        /* The same code by SMS to the person's own mobile when "code by SMS" is on and an SMS account is set. */
+                        Task? sms = null;
+                        if (!string.IsNullOrWhiteSpace(smsTo) && settings.OtpSms && purpose != "register")
+                        {
+                            var text = $"{business}: {code} is your {(purpose == "reset" ? "password reset" : "sign-in")} code. Valid {minutes} min. / رمز التحقق: {code}";
+                            sms = notifier.SmsAsync(purpose == "reset" ? "forgot_password" : "otp", smsTo!, text, identifier, CancellationToken.None);
+                        }
+                        done.TrySetResult(email is null ? null : await email);
+                        if (sms is not null) await sms;
                     }
-                    /* The same code by SMS to the person's own mobile when "code by SMS" is on and an SMS account is set. */
-                    if (!string.IsNullOrWhiteSpace(smsTo) && settings.OtpSms && purpose != "register")
+                    catch (Exception ex)
                     {
-                        var text = $"{business}: {code} is your {(purpose == "reset" ? "password reset" : "sign-in")} code. Valid {minutes} min. / رمز التحقق: {code}";
-                        tasks.Add(notifier.SmsAsync(purpose == "reset" ? "forgot_password" : "otp", smsTo!, text, identifier, CancellationToken.None));
+                        /* Anything that broke before the mail server was even reached is recorded too, so it shows in Ayn's
+                           message log and the sign-in screen can say what happened. */
+                        var failed = new PosApi.Features.Notifications.SendResult(false, "failed", null, $"The code email could not be prepared: {ex.GetType().Name}: {ex.Message}");
+                        done.TrySetResult(failed);
+                        if (!string.IsNullOrWhiteSpace(emailTo)) await notifier.RecordAsync("email", purpose == "reset" ? "forgot_password" : "otp", emailTo!, "Sign-in code", failed, identifier);
+                        throw;
                     }
-                    await Task.WhenAll(tasks);
                 });
             }
         }
 
-        return new OtpChallenge(challengeId, expiresAt, UseDevCode);
+        return new OtpChallenge(challengeId, expiresAt, UseDevCode) { Delivery = delivery };
     }
 
     public async Task<OtpResult> VerifyAsync(string challengeId, string code, CancellationToken ct)
