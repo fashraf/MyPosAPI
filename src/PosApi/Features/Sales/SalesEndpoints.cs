@@ -188,12 +188,7 @@ public static class SalesEndpoints
                 foreach (var m in moves.GroupBy(m => m.ItemId).Select(g => new StockMove(g.Key, g.Sum(x => x.Quantity))))
                 {
                     if (!long.TryParse(m.ItemId, out var stockItem) || m.Quantity <= 0) continue;
-                    var item = await q.Query("core.catalog_item").Where("item_id", stockItem).Where("track_inventory", true)
-                        .Select("stock_quantity").FirstOrDefaultAsync(tx);
-                    if (item is null) continue;
-                    var left = Convert.ToDecimal(((IDictionary<string, object?>)item)["stock_quantity"]) - m.Quantity;
-                    await q.Query("core.catalog_item").Where("item_id", stockItem)
-                        .UpdateAsync(new Dictionary<string, object?> { ["stock_quantity"] = left, ["updated_at_utc"] = now }, tx);
+                    await StockLedger.MoveAsync(q, tx, stockItem, -m.Quantity, "sale", $"INV-{invoiceNo}", null, user.Username, now);
                 }
 
                 created = true;
@@ -282,14 +277,7 @@ public static class SalesEndpoints
                 foreach (object line in await q.Query("sales.sale_line").Where("sale_id", saleId).GetAsync(tx))
                 {
                     var l = RestaurantSessionEndpoints.Row(line);
-                    var item = await q.Query("core.catalog_item").Where("item_id", Convert.ToInt64(l["item_id"])).Where("track_inventory", true)
-                        .Select("stock_quantity").FirstOrDefaultAsync(tx);
-                    if (item is null) continue;
-                    await q.Query("core.catalog_item").Where("item_id", Convert.ToInt64(l["item_id"])).UpdateAsync(new Dictionary<string, object?>
-                    {
-                        ["stock_quantity"] = Convert.ToDecimal(((IDictionary<string, object?>)item)["stock_quantity"]) + Convert.ToDecimal(l["quantity"]),
-                        ["updated_at_utc"] = now,
-                    }, tx);
+                    await StockLedger.MoveAsync(q, tx, Convert.ToInt64(l["item_id"]), Convert.ToDecimal(l["quantity"]), "void", $"INV-{saleId}", body.Reason, actor, now);
                 }
                 return SaleDoc(RestaurantSessionEndpoints.Row(await q.Query("sales.sale").Where("sale_id", saleId).FirstAsync(tx)));
             }, ct);

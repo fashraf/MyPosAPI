@@ -35,6 +35,15 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next, IOptions<Te
             return;
         }
 
+        /* Sign-up creates its own new client, so it needs none to start with. */
+        if (HttpMethods.IsPost(http.Request.Method) && path.Equals("/api/auth/register"))
+        {
+            TenantContext.Current = null;
+            http.Items["tenant"] = "signup";
+            await next(http);
+            return;
+        }
+
         var tenant = await control.ResolveAsync(host, http.RequestAborted);
         /* One sign-in address for all clients. After sign-in the app sends X-Client (the client's code) on every
            request; the token guard below still refuses a token from one client used for another. */

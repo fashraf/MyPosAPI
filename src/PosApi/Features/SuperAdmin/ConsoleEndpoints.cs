@@ -488,7 +488,7 @@ public static class ConsoleEndpoints
     /// The console's "Add client": the client and its address, its database (tested), every table prepared, the
     /// business with its first branch and the owner account, in one go. Each step that fails says which.
     /// </summary>
-    private static async Task<IResult> CreateAsync(JsonObject body, ControlStore control, ClientMetrics metrics, IAuthStore store, IDb db,
+    internal static async Task<IResult> CreateAsync(JsonObject body, ControlStore control, ClientMetrics metrics, IAuthStore store, IDb db,
         IConfiguration config, ICurrentUser user, HttpContext http, CancellationToken ct)
     {
         string S(string k) => body[k] is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : "";
