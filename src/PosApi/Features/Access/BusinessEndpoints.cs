@@ -100,23 +100,45 @@ public static class BusinessEndpoints
             if (nameEn.Length > 160) errors["nameEn"] = ["Use at most 160 characters."];
             if (nameAr.Length > 160) errors["nameAr"] = ["Use at most 160 characters."];
             if (phone.Length > 30) errors["phone"] = ["Use at most 30 characters."];
+            var username = (body.Username ?? "").Trim().ToLowerInvariant();
+            if (username.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(username, @"^[a-z0-9._@+-]{3,40}$"))
+                errors["username"] = ["3–40 characters: letters, numbers, dot, dash or underscore."];
+            if (phone.Length > 0 && PosApi.Tenancy.AccountLocator.MobileKey(phone) is null) errors["phone"] = ["That mobile number does not look right."];
             if (!long.TryParse(user.UserId, out var id)) return Results.Unauthorized();
             if (errors.Count > 0) return Results.ValidationProblem(errors);
 
             await using var conn = await db.OpenAsync(ct);
-            var n = await db.Query(conn).Query("core.app_user").Where("user_id", id).UpdateAsync(new Dictionary<string, object?>
+            var q = db.Query(conn);
+            var me = (await q.Query("core.app_user").Where("user_id", id).Select("phone", "username").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+            if (me is null) return Results.NotFound();
+            /* Username and mobile are sign-in names: unique in the business (the mobile across businesses is checked
+               by Users → Edit; here only someone in this business can clash). */
+            if (username.Length > 0 && username != (me["username"] as string ?? "").ToLowerInvariant()
+                && await q.Query("core.app_user").WhereRaw("LOWER(username) = ?", username).Where("user_id", "<>", id).ExistsAsync(cancellationToken: ct))
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["username"] = ["Another person already has this username."] });
+            var key = PosApi.Tenancy.AccountLocator.MobileKey(phone);
+            if (key is not null && key != PosApi.Tenancy.AccountLocator.MobileKey(me["phone"] as string))
+            {
+                var phones = await q.Query("core.app_user").WhereNotNull("phone").Where("user_id", "<>", id).Select("phone").GetAsync<string>(cancellationToken: ct);
+                if (phones.Any(p => PosApi.Tenancy.AccountLocator.MobileKey(p) == key))
+                    return Results.ValidationProblem(new Dictionary<string, string[]> { ["phone"] = ["Another person already uses this mobile number."] });
+            }
+            var values = new Dictionary<string, object?>
             {
                 ["name_en"] = nameEn.Length > 0 ? nameEn : nameAr,
                 ["name_ar"] = nameAr.Length > 0 ? nameAr : nameEn,
                 ["phone"] = phone.Length > 0 ? phone : null,
                 ["updated_at_utc"] = DateTime.UtcNow,
                 ["updated_by"] = user.Username,
-            }, cancellationToken: ct);
+            };
+            if (username.Length > 0) values["username"] = username;
+            var n = await q.Query("core.app_user").Where("user_id", id).UpdateAsync(values, cancellationToken: ct);
+            PosApi.Tenancy.AccountLocator.Forget();
             return n == 0 ? Results.NotFound() : Results.NoContent();
         }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
     }
 
-    public sealed record MeBody(string? NameEn, string? NameAr, string? Phone);
+    public sealed record MeBody(string? NameEn, string? NameAr, string? Phone, string? Username = null);
     public sealed record CompanyBody(string? NameAr, string? NameEn, string? DescriptionAr, string? DescriptionEn, string? CrNumber, string? VatNumber,
         string? Phone, string? Email, string? Website, string? Street, string? District, string? City, string? PostalCode, string? Country);
     public sealed record BranchBody(string? Code, string? NameAr, string? NameEn, string? Phone, string? AddressAr, string? AddressEn, bool? IsActive,
