@@ -39,6 +39,7 @@ public sealed record RegisterRequest(
     RegistrationBusiness Business,
     RegistrationTax Tax);
 public sealed record OtpRequest(string ChallengeId, string Code, bool? RememberMe = null);
+public sealed record PasskeyRequest(string? Identifier, string? Passkey, bool? RememberMe = null);
 public sealed record ForgotPasswordRequest(string? Identifier);
 public sealed record ResetPasswordRequest(string? ChallengeId, string? Code, string? NewPassword);
 public sealed record RefreshRequest(string RefreshToken);
@@ -70,6 +71,7 @@ public static class AuthEndpoints
         group.MapPost("/register", RegisterAsync).RequireRateLimiting("auth");
         group.MapPost("/login", RequestOtpAsync).RequireRateLimiting("auth");
         group.MapPost("/verify", VerifyOtpAsync).RequireRateLimiting("auth");
+        group.MapPost("/passkey", PasskeyAsync).RequireRateLimiting("auth");
         group.MapPost("/forgot-password", ForgotPasswordAsync).RequireRateLimiting("auth");
         group.MapPost("/reset-password", ResetPasswordAsync).RequireRateLimiting("auth");
         group.MapPost("/refresh", RefreshAsync).RequireRateLimiting("standard");
@@ -349,6 +351,69 @@ public static class AuthEndpoints
     }
 
     /// <summary>Step two: verify the code and issue a session.</summary>
+    /// <summary>
+    /// Quick sign-in on the till: username, email or mobile plus the person's 4-digit passkey (no emailed code).
+    /// Five wrong passkeys lock it for 15 minutes; the password sign-in keeps working.
+    /// </summary>
+    private static async Task<IResult> PasskeyAsync(
+        PasskeyRequest request,
+        IAuthStore store,
+        IPasswordHasher hasher,
+        IJwtTokenService tokens,
+        LicenseGuard licenseGuard,
+        IOptions<AuthOptions> authOptions,
+        HttpContext http,
+        CancellationToken ct)
+    {
+        var identifier = request.Identifier?.Trim();
+        var pin = request.Passkey?.Trim() ?? "";
+        if (string.IsNullOrEmpty(identifier))
+            return Results.BadRequest(ApiError.Create("identifier_required", "Enter your username or mobile number.", "أدخل اسم المستخدم أو رقم الجوال."));
+        if (pin.Length != 4 || !pin.All(char.IsDigit))
+            return Results.BadRequest(ApiError.Create("passkey_required", "Enter your 4-digit passkey.", "أدخل رمز الدخول المكوّن من 4 أرقام."));
+
+        await using var connection = await store.OpenAsync(ct);
+        var user = await store.FindByIdentifierAsync(connection, identifier, ct);
+        http.Items["TypedName"] = user?.Email ?? user?.Username ?? identifier;
+        if (user is null) return NoAccount();
+        if (RejectIfUnusable(user) is { } unusable) return unusable;
+
+        var id = long.Parse(user.UserId, System.Globalization.CultureInfo.InvariantCulture);
+        var key = await connection.QuerySingleAsync<(string? Hash, string? Salt, int Failures, DateTime? LockedUntil)>(new CommandDefinition(
+            "SELECT passkey_hash, passkey_salt, passkey_failures, passkey_locked_until_utc FROM core.app_user WHERE user_id = @Id", new { Id = id }, cancellationToken: ct));
+        if (string.IsNullOrEmpty(key.Hash) || string.IsNullOrEmpty(key.Salt))
+            return Results.Json(ApiError.Create("passkey_not_set", "This account has no passkey yet. Sign in with your password, or ask your manager to set one.",
+                "لا يوجد رمز دخول لهذا الحساب. سجّل الدخول بكلمة المرور، أو اطلب من مديرك تعيينه."), statusCode: 401);
+        if (key.LockedUntil is { } until && until > DateTime.UtcNow)
+        {
+            var minutes = Math.Max(1, (int)Math.Ceiling((until - DateTime.UtcNow).TotalMinutes));
+            return Results.Json(ApiError.Create("passkey_locked", $"Too many wrong passkeys. Try again in {minutes} min, or sign in with your password.",
+                $"محاولات خاطئة كثيرة. حاول بعد {minutes} دقيقة، أو سجّل الدخول بكلمة المرور."), statusCode: 423);
+        }
+        if (!hasher.Verify(pin, key.Hash, key.Salt))
+        {
+            var failures = key.Failures + 1;
+            DateTime? lockUntil = failures >= 5 ? DateTime.UtcNow.AddMinutes(15) : null;
+            await connection.ExecuteAsync(new CommandDefinition(
+                "UPDATE core.app_user SET passkey_failures = @F, passkey_locked_until_utc = @L WHERE user_id = @Id",
+                new { F = lockUntil is null ? failures : 0, L = lockUntil, Id = id }, cancellationToken: ct));
+            return lockUntil is null
+                ? Results.Json(ApiError.Create("wrong_passkey", $"The passkey is not correct. {5 - failures} tries left.", $"رمز الدخول غير صحيح. تبقّى {5 - failures} محاولات."), statusCode: 401)
+                : Results.Json(ApiError.Create("passkey_locked", "Too many wrong passkeys. Try again in 15 min, or sign in with your password.",
+                    "محاولات خاطئة كثيرة. حاول بعد 15 دقيقة، أو سجّل الدخول بكلمة المرور."), statusCode: 423);
+        }
+        if (key.Failures > 0)
+            await connection.ExecuteAsync(new CommandDefinition("UPDATE core.app_user SET passkey_failures = 0, passkey_locked_until_utc = NULL WHERE user_id = @Id", new { Id = id }, cancellationToken: ct));
+
+        var permissions = await store.PermissionsAsync(connection, user.UserId, ct);
+        var branches = await store.BranchesAsync(connection, user.UserId, ct);
+        var (allowed, reason, _) = await licenseGuard.CheckAsync(connection, user.UserId, ct);
+        if (!allowed)
+            return Results.Json(ApiError.Create("license_denied", reason ?? "Access denied.", reason ?? "تم رفض الوصول."), statusCode: 403);
+        return Results.Ok(await IssueSessionAsync(store, connection, tokens, user, permissions, branches, ct,
+            request.RememberMe == true, authOptions.Value.RememberMeDays));
+    }
+
     private static async Task<IResult> VerifyOtpAsync(
         OtpRequest request,
         IAuthStore store,

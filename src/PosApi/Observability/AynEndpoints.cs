@@ -921,7 +921,7 @@ public static class AynEndpoints
         var (ok, failed) = await EachAsync(db, await ClientsAsync(control, clientId, ct), async (cl, conn) => new
         {
             /* Sign-ins from the audit trail: the code step accepted (it names the person); failures are kept there too. */
-            logins = await Rows(db, conn, f => f.Query("audit.audit_entry").Where("action", "LOGIN").Where("api_path", "/api/auth/verify").Where("status_code", 200)
+            logins = await Rows(db, conn, f => f.Query("audit.audit_entry").Where("action", "LOGIN").WhereIn("api_path", new[] { "/api/auth/verify", "/api/auth/passkey" }).Where("status_code", 200)
                 .Where("occurred_at_utc", ">=", start).WhereNotNull("username")
                 .OrderByDesc("occurred_at_utc").Select("username as identifier", "ip_address", "occurred_at_utc as attempted_at_utc").Limit(500), ct),
             failedLogins = (await Rows(db, conn, f => f.Query("audit.audit_entry").Where("action", "LOGIN").Where("occurred_at_utc", ">=", start)

@@ -52,6 +52,7 @@ public static partial class ObservabilityEndpoints
         g.MapGet("/ui-events", UiEventsAsync);
         g.MapGet("/client-activity", ClientActivityAsync);
         g.MapGet("/logins", LoginsAsync);
+        g.MapGet("/clients/{id:long}/users/{userId:long}/logins", UserLoginsAsync);
         g.MapGet("/analytics/activity", ActivityAnalyticsAsync);
         g.MapPost("/databases", CreateDatabaseAsync);
         g.MapGet("/platform/users", AllUsersAsync);
@@ -355,6 +356,43 @@ public static partial class ObservabilityEndpoints
         return result == "success" || a == "LOGIN_FAILED" ? label : $"{label} (failed)";
     }
 
+    /// <summary>One person's sign-ins at one client (newest first): when, how, from where, and why a failed one failed.</summary>
+    private static async Task<IResult> UserLoginsAsync(long id, long userId, ControlStore control, IDb db, int? days, CancellationToken ct)
+    {
+        var since = DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 90, 1, 365));
+        var (ok, failed) = await EachAsync(db, await ClientsAsync(control, id, ct), async (cl, conn) =>
+        {
+            var u = (await Rows(db, conn, f => f.Query("core.app_user").Where("user_id", userId).Select("username", "email", "phone", "name_en"), ct)).FirstOrDefault();
+            if (u is null) return (user: (IDictionary<string, object?>?)null, rows: new List<IDictionary<string, object?>>());
+            var names = new[] { u["username"] as string, u["email"] as string, u["phone"] as string }.Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v!.ToLowerInvariant()).Distinct().ToArray();
+            var rows = await Rows(db, conn, f => f.Query("audit.audit_entry").WhereIn("action", new[] { "LOGIN", "LOGIN_FAILED" }).Where("occurred_at_utc", ">=", since)
+                .WhereRaw("LOWER(username) IN (" + string.Join(", ", names.Select(_ => "?")) + ")", names)
+                .Select("action", "api_path", "status_code", "ip_address", "user_agent", "error_message", "occurred_at_utc")
+                .OrderByDesc("audit_id").Limit(500), ct);
+            return (user: (IDictionary<string, object?>?)u, rows);
+        }, ct);
+        var hit = ok.FirstOrDefault();
+        if (hit.Value.user is null) return Results.Json(new { code = "not_found", messageEn = "That user does not exist at this client." }, statusCode: 404);
+        /* The password step is only half a sign-in: show completed sign-ins (code or passkey accepted) and every failure. */
+        var items = hit.Value.rows
+            .Where(r => (string)r["action"]! == "LOGIN_FAILED" || r["api_path"] as string is "/api/auth/verify" or "/api/auth/passkey")
+            .Select(r =>
+            {
+                var path = r["api_path"] as string ?? "";
+                return new
+                {
+                    at = Dt(r["occurred_at_utc"]), ok = (string)r["action"]! == "LOGIN",
+                    method = path.EndsWith("/passkey", StringComparison.Ordinal) ? "Passkey" : path.EndsWith("/verify", StringComparison.Ordinal) ? "Password + emailed code" : "Password",
+                    ip = r["ip_address"] as string, device = Device(r["user_agent"] as string), reason = r["error_message"] as string,
+                };
+            }).ToList();
+        return Results.Ok(new
+        {
+            name = hit.Value.user["name_en"] as string, total = items.Count, succeeded = items.Count(i => i.ok), failed = items.Count(i => !i.ok),
+            last = items.FirstOrDefault(i => i.ok)?.at, items, unreachable = failed,
+        });
+    }
+
     private static async Task<IResult> LoginsAsync(ControlStore control, IDb db, long? clientId, int? days, CancellationToken ct)
     {
         var since = DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 7, 1, 90));
@@ -509,7 +547,7 @@ public static partial class ObservabilityEndpoints
         /* A sign-in is the code step succeeding (/api/auth/verify); a failure is a wrong password or a wrong code. */
         var rows = await Rows(db, conn, f => f.Query("audit.audit_entry").WhereIn("action", new[] { "LOGIN", "LOGIN_FAILED" }).Where("occurred_at_utc", ">=", since)
             .WhereNotNull("username")
-            .Where(w => w.Where("action", "LOGIN_FAILED").OrWhere("api_path", "/api/auth/verify"))
+            .Where(w => w.Where("action", "LOGIN_FAILED").OrWhereIn("api_path", new[] { "/api/auth/verify", "/api/auth/passkey" }))
             .Select("username", "action", "ip_address", "user_agent", "error_message", "occurred_at_utc").OrderByDesc("audit_id").Limit(take), ct);
         return rows.Select(r => (IDictionary<string, object?>)new Dictionary<string, object?>
         {

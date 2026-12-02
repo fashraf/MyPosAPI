@@ -18,8 +18,13 @@ public static class UserAccountEndpoints
 {
     public sealed record RoleBody(string Id, string? NameAr, string? NameEn, List<string>? Permissions);
     public sealed record UpsertBody(
-        string? PreviousEmail, string Email, string? Username, string? NameAr, string? NameEn, string? Phone,
-        string RoleId, string? Status, string? Password, List<string>? BranchIds, RoleBody? Role);
+        string? PreviousEmail, string? Email, string? Username, string? NameAr, string? NameEn, string? Phone,
+        string RoleId, string? Status, string? Password, List<string>? BranchIds, RoleBody? Role,
+        string? PreviousUsername = null, string? Passkey = null);
+
+    /// <summary>A 4-digit passkey that is not trivially guessable (1111, 1234, 4321 …).</summary>
+    public static bool IsWeakPasskey(string pin) =>
+        pin.Distinct().Count() == 1 || "01234567890".Contains(pin, StringComparison.Ordinal) || "09876543210".Contains(pin, StringComparison.Ordinal);
 
     private const string Owner = "rol_owner";
 
@@ -27,7 +32,15 @@ public static class UserAccountEndpoints
     {
         var email = (body.Email ?? "").Trim().ToLowerInvariant();
         var errors = new Dictionary<string, string[]>();
-        if (!System.Text.RegularExpressions.Regex.IsMatch(email, @"^[^\s@]+@[^\s@]+\.[^\s@]+$")) errors["email"] = ["Enter a valid email address."];
+        var phone = string.IsNullOrWhiteSpace(body.Phone) ? null : body.Phone.Trim();
+        var typedUsername = string.IsNullOrWhiteSpace(body.Username) ? null : body.Username.Trim().ToLowerInvariant();
+        /* Sign-in works with an email, a mobile or a username: at least one is needed (an email is optional). */
+        if (email.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(email, @"^[^\s@]+@[^\s@]+\.[^\s@]+$")) errors["email"] = ["Enter a valid email address."];
+        if (email.Length == 0 && phone is null && typedUsername is null) errors["email"] = ["Enter an email, a mobile number or a username so this person can sign in."];
+        if (phone is not null && PosApi.Tenancy.AccountLocator.MobileKey(phone) is null) errors["phone"] = ["That mobile number does not look right."];
+        var passkey = (body.Passkey ?? "").Trim();
+        if (passkey.Length > 0 && (passkey.Length != 4 || !passkey.All(char.IsDigit))) errors["passkey"] = ["The passkey is exactly 4 digits."];
+        else if (passkey.Length > 0 && IsWeakPasskey(passkey)) errors["passkey"] = ["Too easy to guess. Avoid repeated or running digits."];
         var nameEn = (body.NameEn ?? "").Trim(); var nameAr = (body.NameAr ?? "").Trim();
         if (nameEn.Length == 0 && nameAr.Length == 0) errors["nameEn"] = ["Enter the person's name."];
         if (string.IsNullOrWhiteSpace(body.RoleId)) errors["roleId"] = ["Choose a role."];
@@ -35,25 +48,47 @@ public static class UserAccountEndpoints
         if (errors.Count > 0) return Results.ValidationProblem(errors);
         var status = body.Status is "suspended" or "expired" ? body.Status : "active";   // "invited" signs in as active
         var previous = (body.PreviousEmail ?? email).Trim().ToLowerInvariant();
+        var previousUsername = (body.PreviousUsername ?? typedUsername ?? "").Trim().ToLowerInvariant();
 
         /* One email, one person, on the whole platform. Other clients first (their own databases), then this one. */
         var tenant = TenantContext.Current;
         var control = services.GetService<ControlStore>();
-        if (control is not null && tenant is not null)
+        if (control is not null && tenant is not null && email.Length > 0)
         {
             var used = await PosApi.Observability.AynEndpoints.EmailInUseAsync(control, db, email, ct, exceptTenant: tenant.Id);
             TenantContext.Current = tenant;
             if (used is not null) return Results.ValidationProblem(new Dictionary<string, string[]> { ["email"] = [$"This email is already used ({used})."] });
         }
+        /* A mobile is a sign-in name too, so it must not belong to someone at another client. */
+        if (control is not null && tenant is not null && phone is not null && services.GetService<PosApi.Tenancy.AccountLocator>() is { } locator)
+        {
+            PosApi.Tenancy.AccountLocator.Forget();
+            var owner = await locator.FindAsync(db, phone, ct);
+            TenantContext.Current = tenant;
+            if (owner is not null && owner.Id != tenant.Id)
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["phone"] = ["This mobile number is already used at another business."] });
+        }
 
         var result = await db.InTransactionAsync<IResult>(async (conn, tx) =>
         {
             var q = db.Query(conn);
-            var row = (await q.Query("core.app_user").WhereRaw("LOWER(email) = ?", previous).GetAsync(tx)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+            /* The same person: matched by their previous email, or (no email) their previous username. */
+            var row = previous.Length > 0
+                ? (await q.Query("core.app_user").WhereRaw("LOWER(email) = ?", previous).GetAsync(tx)).Cast<IDictionary<string, object?>>().FirstOrDefault()
+                : null;
+            if (row is null && previousUsername.Length > 0)
+                row = (await q.Query("core.app_user").WhereRaw("LOWER(username) = ?", previousUsername).GetAsync(tx)).Cast<IDictionary<string, object?>>().FirstOrDefault();
             long? id = row is null ? null : Convert.ToInt64(row["user_id"]);
-            if (await q.Query("core.app_user").WhereRaw("LOWER(email) = ?", email).When(id is not null, w => w.Where("user_id", "<>", id!.Value)).ExistsAsync(tx))
+            if (email.Length > 0 && await q.Query("core.app_user").WhereRaw("LOWER(email) = ?", email).When(id is not null, w => w.Where("user_id", "<>", id!.Value)).ExistsAsync(tx))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["email"] = ["Another person in this business already uses this email."] });
-            var username = string.IsNullOrWhiteSpace(body.Username) ? email : body.Username.Trim().ToLowerInvariant();
+            if (phone is not null)
+            {
+                var key = PosApi.Tenancy.AccountLocator.MobileKey(phone);
+                var phones = await q.Query("core.app_user").WhereNotNull("phone").When(id is not null, w => w.Where("user_id", "<>", id!.Value)).Select("phone").GetAsync<string>(tx);
+                if (phones.Any(x => PosApi.Tenancy.AccountLocator.MobileKey(x) == key))
+                    return Results.ValidationProblem(new Dictionary<string, string[]> { ["phone"] = ["Another person in this business already uses this mobile number."] });
+            }
+            var username = typedUsername ?? (email.Length > 0 ? email : new string(phone!.Where(char.IsDigit).ToArray()));
             if (await q.Query("core.app_user").WhereRaw("LOWER(username) = ?", username).When(id is not null, w => w.Where("user_id", "<>", id!.Value)).ExistsAsync(tx))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["username"] = ["Another person already has this username."] });
 
@@ -85,10 +120,15 @@ public static class UserAccountEndpoints
             var values = new Dictionary<string, object?>
             {
                 ["username"] = username, ["name_ar"] = nameAr.Length > 0 ? nameAr : nameEn, ["name_en"] = nameEn.Length > 0 ? nameEn : nameAr,
-                ["email"] = email, ["phone"] = string.IsNullOrWhiteSpace(body.Phone) ? null : body.Phone.Trim(), ["role_id"] = body.RoleId,
+                ["email"] = email.Length > 0 ? email : null, ["phone"] = phone, ["role_id"] = body.RoleId,
                 ["status"] = status, ["updated_at_utc"] = now, ["updated_by"] = user.Username,
             };
             if (!string.IsNullOrEmpty(body.Password)) { var (hash, salt) = hasher.Hash(body.Password); values["password_hash"] = hash; values["password_salt"] = salt; }
+            if (passkey.Length == 4)
+            {
+                var (ph, ps) = hasher.Hash(passkey);
+                values["passkey_hash"] = ph; values["passkey_salt"] = ps; values["passkey_failures"] = 0; values["passkey_locked_until_utc"] = null;
+            }
             if (id is null)
             {
                 id = await numbers.NextAsync(conn, tx, "user");
