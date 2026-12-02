@@ -36,6 +36,25 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next, IOptions<Te
         }
 
         var tenant = await control.ResolveAsync(host, http.RequestAborted);
+        /* One sign-in address for all clients. After sign-in the app sends X-Client (the client's code) on every
+           request; the token guard below still refuses a token from one client used for another. */
+        if (http.Request.Headers["X-Client"].FirstOrDefault() is { Length: > 0 } chosen && !string.Equals(chosen, tenant?.Slug, StringComparison.OrdinalIgnoreCase))
+        {
+            tenant = await control.ResolveAsync($"{chosen.Trim().ToLowerInvariant()}.{options.Value.RootDomain}", http.RequestAborted);
+            if (tenant is null) { await Refuse(http, 404, "unknown_client", "That business was not found. Sign in again.", "لم يتم العثور على المنشأة. سجّل الدخول مرة أخرى."); return; }
+        }
+        /* Sign-in and forgot password, before a client is known: find it from the email or mobile typed. */
+        else if (HttpMethods.IsPost(http.Request.Method) && (path.Equals("/api/auth/login") || path.Equals("/api/auth/forgot-password")))
+        {
+            var identifier = await PeekIdentifierAsync(http);
+            if (identifier is not null)
+            {
+                var db = http.RequestServices.GetRequiredService<PosApi.Data.IDb>();
+                var owner = await http.RequestServices.GetRequiredService<AccountLocator>().FindAsync(db, identifier, http.RequestAborted);
+                if (owner is not null) tenant = owner;
+                else if (tenant is null) { await Refuse(http, 404, "account_not_found", "No account uses that email or mobile number. Check it, or ask your administrator to add you.", "لا يوجد حساب بهذا البريد أو رقم الجوال. تحقق منه، أو اطلب من المسؤول إضافتك."); return; }
+            }
+        }
         if (tenant is null && !string.IsNullOrWhiteSpace(options.Value.FallbackSlug))
             tenant = await control.ResolveAsync($"{options.Value.FallbackSlug}.{options.Value.RootDomain}", http.RequestAborted);
         if (tenant is null) { await Refuse(http, 404, "unknown_client", $"No business is set up at {host}.", "لا توجد منشأة على هذا العنوان."); return; }
@@ -43,8 +62,27 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next, IOptions<Te
 
         TenantContext.Current = tenant;
         http.Items["tenant"] = tenant.Slug;
+        /* Tell the app which client answered, so it can send X-Client from now on. */
+        http.Response.Headers["X-Client"] = tenant.Slug;
         try { await next(http); }
         finally { TenantContext.Current = null; }
+    }
+
+    /// <summary>Reads "identifier" from a small JSON body and rewinds it for the endpoint.</summary>
+    private static async Task<string?> PeekIdentifierAsync(HttpContext http)
+    {
+        if (http.Request.ContentLength is > 8192) return null;
+        http.Request.EnableBuffering();
+        try
+        {
+            using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted);
+            foreach (var p in doc.RootElement.EnumerateObject())
+                if (string.Equals(p.Name, "identifier", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String)
+                    return p.Value.GetString()?.Trim();
+            return null;
+        }
+        catch (JsonException) { return null; }
+        finally { http.Request.Body.Position = 0; }
     }
 
     private static async Task Refuse(HttpContext http, int status, string code, string en, string ar)

@@ -224,6 +224,7 @@ try
     builder.Services.AddScoped<ICurrentUser, CurrentUser>();
     builder.Services.Configure<PosApi.Tenancy.TenancyOptions>(builder.Configuration.GetSection(PosApi.Tenancy.TenancyOptions.Section));
     builder.Services.AddSingleton<PosApi.Tenancy.ControlStore>();
+    builder.Services.AddSingleton<PosApi.Tenancy.AccountLocator>();
     builder.Services.AddSingleton<PosApi.Tenancy.ClientMetrics>();
     builder.Services.AddSingleton<PosApi.Observability.ErrorLog>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PosApi.Observability.ErrorLog>());
@@ -332,6 +333,7 @@ try
                           (uri.Host == "localhost" || uri.Host == "127.0.0.1"))
                       .AllowAnyHeader()
                       .AllowAnyMethod()
+                      .WithExposedHeaders("X-Client")
                       .AllowCredentials();
             }
             else
@@ -342,6 +344,7 @@ try
                 policy.WithOrigins(allowedOrigins)
                       .AllowAnyHeader()
                       .AllowAnyMethod()
+                      .WithExposedHeaders("X-Client")
                       .AllowCredentials();
             }
         }));
