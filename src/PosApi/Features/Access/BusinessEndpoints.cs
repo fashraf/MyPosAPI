@@ -61,24 +61,35 @@ public static class BusinessEndpoints
             var q = db.Query(conn);
             var company = (await q.Query("core.company").OrderBy("company_id").GetAsync(cancellationToken: ct))
                 .Cast<IDictionary<string, object?>>().FirstOrDefault();
-            var branches = (await q.Query("core.branch").OrderBy("branch_id").Select("branch_id", "code", "name_ar", "name_en").GetAsync(cancellationToken: ct))
+            var branches = (await q.Query("core.branch").OrderBy("branch_id").Select("branch_id", "code", "name_ar", "name_en", "phone", "address_ar", "address_en", "is_active").GetAsync(cancellationToken: ct))
                 .Cast<IDictionary<string, object?>>();
-            var users = (await q.Query("core.app_user").OrderBy("user_id").Select("user_id", "username", "name_ar", "name_en", "email", "phone", "role_id", "status").GetAsync(cancellationToken: ct))
+            var users = (await q.Query("core.app_user").OrderBy("user_id").Select("user_id", "username", "name_ar", "name_en", "email", "phone", "role_id", "status", "employee_no").GetAsync(cancellationToken: ct))
                 .Cast<IDictionary<string, object?>>();
             string? S(IDictionary<string, object?>? r, string k) => r is not null && r.TryGetValue(k, out var v) ? v?.ToString() : null;
             return Results.Ok(new
             {
                 nameAr = S(company, "name_ar") ?? "", nameEn = S(company, "name_en") ?? "",
                 crNumber = S(company, "cr_number") ?? "", vatNumber = S(company, "vat_number") ?? "", city = S(company, "city") ?? "",
-                branches = branches.Select(b => new { id = S(b, "branch_id"), code = S(b, "code"), nameAr = S(b, "name_ar"), nameEn = S(b, "name_en"), city = S(company, "city") }),
+                /* Everything the company profile shows, from the database (nothing filled in by the app). */
+                descriptionAr = S(company, "description_ar") ?? "", descriptionEn = S(company, "description_en") ?? "",
+                phone = S(company, "phone") ?? "", email = S(company, "email") ?? "", website = S(company, "website") ?? "",
+                street = S(company, "street") ?? "", district = S(company, "district") ?? "", postalCode = S(company, "postal_code") ?? "", country = S(company, "country") ?? "",
+                branches = branches.Select(b => new { id = S(b, "branch_id"), code = S(b, "code"), nameAr = S(b, "name_ar"), nameEn = S(b, "name_en"), city = S(company, "city"),
+                    phone = S(b, "phone"), addressAr = S(b, "address_ar"), addressEn = S(b, "address_en"), isActive = b["is_active"] is not bool a || a }),
                 users = users.Select(u => new { id = S(u, "user_id"), username = S(u, "username"), nameAr = S(u, "name_ar"), nameEn = S(u, "name_en"),
-                    email = S(u, "email"), phone = S(u, "phone"), roleId = S(u, "role_id"), status = S(u, "status") }),
+                    email = S(u, "email"), phone = S(u, "phone"), roleId = S(u, "role_id"), status = S(u, "status"), employeeNo = S(u, "employee_no") }),
             });
         }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
 
         /* The signed-in person's own name and mobile (Profile page). The sign-in record is what emails, Ayn and other
            devices show, so a name changed only in the browser came back on the next sign-in. Email is not changed
            here: it is the sign-in identity and needs a verified change. */
+        app.MapPut("/api/business/company", SaveCompanyAsync).RequireAuthorization(PermissionPolicy.For("company.edit")).RequireRateLimiting("standard").WithTags("Business");
+        app.MapPost("/api/business/branches", (BranchBody b, IDb db, INumberSeries n, ICurrentUser u, CancellationToken ct) => SaveBranchAsync(null, b, db, n, u, ct))
+            .RequireAuthorization(PermissionPolicy.For("branches.create")).RequireRateLimiting("standard").WithTags("Business");
+        app.MapPut("/api/business/branches/{branchId:long}", (long branchId, BranchBody b, IDb db, INumberSeries n, ICurrentUser u, CancellationToken ct) => SaveBranchAsync(branchId, b, db, n, u, ct))
+            .RequireAuthorization(PermissionPolicy.For("branches.edit")).RequireRateLimiting("standard").WithTags("Business");
+
         app.MapPut("/api/business/me", async (MeBody body, IDb db, ICurrentUser user, CancellationToken ct) =>
         {
             var errors = new Dictionary<string, string[]>();
@@ -106,4 +117,85 @@ public static class BusinessEndpoints
     }
 
     public sealed record MeBody(string? NameEn, string? NameAr, string? Phone);
+    public sealed record CompanyBody(string? NameAr, string? NameEn, string? DescriptionAr, string? DescriptionEn, string? CrNumber, string? VatNumber,
+        string? Phone, string? Email, string? Website, string? Street, string? District, string? City, string? PostalCode, string? Country);
+    public sealed record BranchBody(string? Code, string? NameAr, string? NameEn, string? Phone, string? AddressAr, string? AddressEn, bool? IsActive,
+        decimal? VatRatePercent, bool? PricesIncludeVat, bool? AllowNegativeStock);
+
+    private static object? Blank(string? v) => string.IsNullOrWhiteSpace(v) ? null : v.Trim();
+
+    /// <summary>The company profile, saved to core.company (engine-neutral; the old /api/company used a SQL Server procedure).</summary>
+    private static async Task<IResult> SaveCompanyAsync(CompanyBody b, IDb db, CancellationToken ct)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (string.IsNullOrWhiteSpace(b.NameEn) && string.IsNullOrWhiteSpace(b.NameAr)) errors["nameEn"] = ["Enter the business name."];
+        if (!string.IsNullOrWhiteSpace(b.VatNumber) && !System.Text.RegularExpressions.Regex.IsMatch(b.VatNumber.Trim(), @"^3\d{13}3$"))
+            errors["vatNumber"] = ["A Saudi VAT number is 15 digits beginning and ending with 3."];
+        if (!string.IsNullOrWhiteSpace(b.CrNumber) && !System.Text.RegularExpressions.Regex.IsMatch(b.CrNumber.Trim(), @"^\d{10}$"))
+            errors["crNumber"] = ["A CR number is 10 digits."];
+        if (!string.IsNullOrWhiteSpace(b.Email) && !System.Text.RegularExpressions.Regex.IsMatch(b.Email.Trim(), @"^[^\s@]+@[^\s@]+\.[^\s@]+$"))
+            errors["email"] = ["Enter a valid email address."];
+        if (errors.Count > 0) return Results.ValidationProblem(errors);
+        var now = DateTime.UtcNow;
+        var values = new Dictionary<string, object?>
+        {
+            ["name_ar"] = (b.NameAr ?? b.NameEn)!.Trim(), ["name_en"] = (b.NameEn ?? b.NameAr)!.Trim(),
+            ["description_ar"] = Blank(b.DescriptionAr), ["description_en"] = Blank(b.DescriptionEn),
+            ["cr_number"] = Blank(b.CrNumber), ["vat_number"] = Blank(b.VatNumber), ["phone"] = Blank(b.Phone), ["email"] = Blank(b.Email)?.ToString()?.ToLowerInvariant(),
+            ["website"] = Blank(b.Website), ["street"] = Blank(b.Street), ["district"] = Blank(b.District), ["city"] = Blank(b.City),
+            ["postal_code"] = Blank(b.PostalCode), ["country"] = Blank(b.Country), ["updated_at_utc"] = now,
+        };
+        await using var conn = await db.OpenAsync(ct);
+        var q = db.Query(conn);
+        var id = (await q.Query("core.company").OrderBy("company_id").Select("company_id").GetAsync<long?>(cancellationToken: ct)).FirstOrDefault();
+        if (id is null) { values["created_at_utc"] = now; await q.Query("core.company").InsertAsync(values, cancellationToken: ct); }
+        else await q.Query("core.company").Where("company_id", id.Value).UpdateAsync(values, cancellationToken: ct);
+        return Results.Ok(new { saved = true });
+    }
+
+    /// <summary>Create (no id) or change a branch, with its tax and stock settings.</summary>
+    private static async Task<IResult> SaveBranchAsync(long? branchId, BranchBody b, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (string.IsNullOrWhiteSpace(b.NameEn) && string.IsNullOrWhiteSpace(b.NameAr)) errors["nameEn"] = ["Enter the branch name."];
+        if (b.VatRatePercent is < 0 or > 100) errors["vatRatePercent"] = ["Between 0 and 100."];
+        if (errors.Count > 0) return Results.ValidationProblem(errors);
+        return await db.InTransactionAsync<IResult>(async (conn, tx) =>
+        {
+            var q = db.Query(conn);
+            var now = DateTime.UtcNow;
+            var code = string.IsNullOrWhiteSpace(b.Code) ? null : b.Code.Trim().ToUpperInvariant();
+            if (code is not null && await q.Query("core.branch").Where("code", code).When(branchId is not null, w => w.Where("branch_id", "<>", branchId!.Value)).ExistsAsync(tx))
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["code"] = ["Another branch already has this code."] });
+            var values = new Dictionary<string, object?>
+            {
+                ["name_ar"] = (b.NameAr ?? b.NameEn)!.Trim(), ["name_en"] = (b.NameEn ?? b.NameAr)!.Trim(), ["phone"] = Blank(b.Phone),
+                ["address_ar"] = Blank(b.AddressAr), ["address_en"] = Blank(b.AddressEn), ["is_active"] = b.IsActive ?? true, ["updated_at_utc"] = now,
+            };
+            if (branchId is null)
+            {
+                var id = await numbers.NextAsync(conn, tx, "branch");
+                values["branch_id"] = id; values["code"] = code ?? $"BR-{id:000}"; values["created_at_utc"] = now;
+                await q.Query("core.branch").InsertAsync(values, tx);
+                branchId = id;
+                /* Owners work everywhere: the new branch is theirs at once. */
+                var owners = await q.Query("core.app_user").Where("role_id", "rol_owner").Select("user_id").GetAsync<long>(tx);
+                foreach (var o in owners) await q.Query("core.user_branch").InsertAsync(new { user_id = o, branch_id = id }, tx);
+            }
+            else
+            {
+                if (code is not null) values["code"] = code;
+                if (await q.Query("core.branch").Where("branch_id", branchId.Value).UpdateAsync(values, tx) == 0)
+                    return Results.NotFound();
+            }
+            var settings = new Dictionary<string, object?> { ["updated_at_utc"] = now, ["updated_by"] = user.Username };
+            if (b.VatRatePercent is not null) settings["vat_rate_percent"] = b.VatRatePercent;
+            if (b.PricesIncludeVat is not null) settings["prices_include_vat"] = b.PricesIncludeVat;
+            if (b.AllowNegativeStock is not null) settings["allow_negative_stock"] = b.AllowNegativeStock;
+            if (await q.Query("core.branch_settings").Where("branch_id", branchId.Value).ExistsAsync(tx))
+                await q.Query("core.branch_settings").Where("branch_id", branchId.Value).UpdateAsync(settings, tx);
+            else { settings["branch_id"] = branchId.Value; await q.Query("core.branch_settings").InsertAsync(settings, tx); }
+            return Results.Ok(new { branchId = branchId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+        }, ct);
+    }
 }
