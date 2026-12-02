@@ -6,6 +6,7 @@ using PosApi.Auth;
 using PosApi.Common;
 using Microsoft.Extensions.Options;
 using PosApi.Data;
+using PosApi.Tenancy;
 
 namespace PosApi.Features.Access;
 
@@ -89,78 +90,98 @@ public static class AuthEndpoints
     /// No session is issued here. Registration ends at the OTP step, so an
     /// address nobody controls cannot become a working account.
     /// </summary>
+    /// <summary>The account a self sign-up acts as (shown as "Self sign-up" in Ayn's audit).</summary>
+    private sealed class SignUpActor(string email) : ICurrentUser
+    {
+        public bool IsAuthenticated => true;
+        public string UserId => "0";
+        public string Username => $"Self sign-up ({email})";
+        public string RoleId => "signup";
+        public IReadOnlySet<string> Permissions { get; } = new HashSet<string>();
+        public IReadOnlySet<string> BranchIds { get; } = new HashSet<string>();
+        public bool Can(string permission) => false;
+        public bool CanSeeBranch(string? branchId) => false;
+    }
+
+    /// <summary>A short, unique client code from the business name (letters and digits) plus 4 random characters.</summary>
+    private static string NewSlug(string name)
+    {
+        var letters = new string(name.ToLowerInvariant().Where(ch => ch is >= 'a' and <= 'z' or >= '0' and <= '9').Take(12).ToArray());
+        return $"{(letters.Length >= 3 ? letters : "biz")}{Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(2)).ToLowerInvariant()}";
+    }
+
+    /// <summary>
+    /// Sign-up creates a NEW client: its own database, company, first branch and owner (a trial), exactly like
+    /// "Add client" in Ayn. (It used to add the business to whichever client answered the sign-in address.)
+    /// </summary>
     private static async Task<IResult> RegisterAsync(
         RegisterRequest request,
+        ControlStore control,
+        ClientMetrics metrics,
         IAuthStore store,
         IOtpService otp,
         IDb db,
-        IPasswordHasher hasher,
+        IConfiguration config,
+        HttpContext http,
         ILogger<Program> logger,
         CancellationToken ct)
     {
         var fieldErrors = new Dictionary<string, string[]>();
-
-        if (string.IsNullOrWhiteSpace(request.Business.NameAr))
-            fieldErrors["business.nameAr"] = ["The Arabic business name is required."];
-
-        if (string.IsNullOrWhiteSpace(request.Business.NameEn))
-            fieldErrors["business.nameEn"] = ["The English business name is required."];
-
-        if (string.IsNullOrWhiteSpace(request.Owner.Email))
-            fieldErrors["owner.email"] = ["An email address is required."];
-
+        var email = (request.Owner.Email ?? "").Trim().ToLowerInvariant();
+        var mobile = string.IsNullOrWhiteSpace(request.Owner.Mobile) ? null : request.Owner.Mobile.Trim();
+        if (string.IsNullOrWhiteSpace(request.Business.NameAr)) fieldErrors["business.nameAr"] = ["The Arabic business name is required."];
+        if (string.IsNullOrWhiteSpace(request.Business.NameEn)) fieldErrors["business.nameEn"] = ["The English business name is required."];
+        if (email.Length == 0) fieldErrors["owner.email"] = ["An email address is required."];
+        else if (!System.Text.RegularExpressions.Regex.IsMatch(email, @"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")) fieldErrors["owner.email"] = ["Enter a valid email address."];
+        if (mobile is not null && PosApi.Tenancy.AccountLocator.MobileKey(mobile) is null) fieldErrors["owner.mobile"] = ["Enter a valid mobile number."];
+        if (string.IsNullOrEmpty(request.Owner.Password) || request.Owner.Password.Length < 8) fieldErrors["owner.password"] = ["Use a password of at least 8 characters."];
+        var vat = request.Tax.IsVatRegistered ? request.Tax.VatNumber?.Trim() : null;
+        if (!string.IsNullOrEmpty(vat) && !System.Text.RegularExpressions.Regex.IsMatch(vat, @"^3\d{13}3$")) fieldErrors["tax.vatNumber"] = ["A Saudi VAT number is 15 digits beginning and ending with 3."];
         if (fieldErrors.Count > 0)
-        {
-            return Results.BadRequest(ApiError.Create(
-                "validation_failed",
-                "Some details are missing.",
-                "بعض البيانات ناقصة.",
-                fieldErrors));
-        }
+            return Results.BadRequest(ApiError.Create("validation_failed", "Some details are missing or not right.", "بعض البيانات ناقصة أو غير صحيحة.", fieldErrors));
+
+        /* Email and mobile are sign-in names: used once on the whole platform. */
+        var locator = http.RequestServices.GetRequiredService<PosApi.Tenancy.AccountLocator>();
+        PosApi.Tenancy.AccountLocator.Forget();
+        TenantContext.Current = null;
+        if (await locator.FindAsync(db, email, ct) is not null || await PosApi.Observability.AynEndpoints.EmailInUseAsync(control, db, email, ct) is not null)
+            return Results.Json(ApiError.Create("email_taken", "An account already exists for that email address. Sign in, or use Forgot password.",
+                "يوجد حساب مسجّل بهذا البريد. سجّل الدخول أو استخدم «نسيت كلمة المرور»."), statusCode: StatusCodes.Status409Conflict);
+        if (mobile is not null && await locator.FindAsync(db, mobile, ct) is not null)
+            return Results.Json(ApiError.Create("mobile_taken", "An account already exists for that mobile number.", "يوجد حساب مسجّل بهذا الرقم."), statusCode: StatusCodes.Status409Conflict);
 
         var ownerName = $"{request.Owner.FirstName} {request.Owner.LastName}".Trim();
-
-        var (error, userId, branchId) = await store.RegisterBusinessAsync(new RegistrationInput(
-            request.Business.NameAr, request.Business.NameEn,
-            request.Tax.IsVatRegistered ? request.Tax.CrNumber : null,
-            request.Tax.IsVatRegistered ? request.Tax.VatNumber : null,
-            request.Business.City, request.Business.NameAr, request.Business.NameEn,
-            // The wizard collects one name. Storing it in both columns keeps the NOT NULL contract honest.
-            ownerName, ownerName, request.Owner.Email.Trim(),
-            string.IsNullOrWhiteSpace(request.Owner.Mobile) ? null : request.Owner.Mobile.Trim()), ct);
-
-        if (error != RegistrationError.None)
+        var body = new System.Text.Json.Nodes.JsonObject
         {
-            var apiError = error switch
-            {
-                RegistrationError.NameRequired => ApiError.Create("name_required",
-                    "The business needs both an Arabic and an English name.",
-                    "المنشأة تحتاج اسمًا بالعربية وآخر بالإنجليزية."),
-                RegistrationError.EmailRequired => ApiError.Create("email_required",
-                    "An email address is required.", "البريد الإلكتروني مطلوب."),
-                RegistrationError.EmailTaken => ApiError.Create("email_taken",
-                    "An account already exists for that email address.",
-                    "يوجد حساب مسجّل بهذا البريد الإلكتروني."),
-                RegistrationError.MobileTaken => ApiError.Create("mobile_taken",
-                    "An account already exists for that mobile number.",
-                    "يوجد حساب مسجّل بهذا الرقم."),
-                RegistrationError.BadVat => ApiError.Create("bad_vat",
-                    "A Saudi VAT number is 15 digits beginning and ending with 3.",
-                    "الرقم الضريبي السعودي ١٥ رقمًا يبدأ وينتهي بالرقم ٣."),
-                _ => ApiError.Create("registration_failed",
-                    "Registration could not be completed.", "تعذّر إكمال التسجيل.")
-            };
-            return Results.Json(apiError, statusCode: StatusCodes.Status422UnprocessableEntity);
+            ["companyName"] = request.Business.NameEn.Trim(), ["companyNameAr"] = request.Business.NameAr.Trim(), ["slug"] = NewSlug(request.Business.NameEn),
+            ["createDatabase"] = true, ["trial"] = true, ["plan"] = "Trial", ["city"] = request.Business.City ?? "",
+            ["businessType"] = request.Business.BusinessType ?? "", ["industry"] = request.Business.BusinessCategory ?? "",
+            ["cr"] = request.Tax.IsVatRegistered ? request.Tax.CrNumber?.Trim() ?? "" : "", ["vat"] = vat ?? "",
+            ["adminName"] = ownerName.Length > 0 ? ownerName : email, ["adminEmail"] = email, ["adminPhone"] = mobile ?? "",
+            ["adminUsername"] = email, ["adminPassword"] = request.Owner.Password, ["notes"] = "Self sign-up",
+        };
+        var actor = new SignUpActor(email);
+        var created = await PosApi.Features.SuperAdmin.ConsoleEndpoints.CreateAsync(body, control, metrics, store, db, config, actor, http, ct);
+        if (created is not Microsoft.AspNetCore.Http.HttpResults.Ok<object> && created is not IStatusCodeHttpResult { StatusCode: 200 })
+        {
+            logger.LogWarning("Self sign-up for {Email} failed while creating the client.", email);
+            return created;
         }
 
-        logger.LogInformation("Business registered, owner {UserId}.", userId);
-        /* The password chosen on the sign-up form (it was accepted but never saved, so nobody could sign in with it). */
-        await UserAccountEndpoints.SetPasswordAsync(db, request.Owner.Email, request.Owner.Password, hasher, ct);
-
-        var challenge = await otp.IssueAsync(request.Owner.Email.Trim(), "register", ct, request.Owner.Email.Trim());
-
-        var reply = await ChallengeAnswer(challenge, request.Owner.Email.Trim(), ct);
-        return Results.Ok(new { userId, branchId, reply.challengeId, reply.expiresAtUtc, reply.devMode, reply.sentTo, reply.delivery });
+        /* The new client: the code is sent in a sign-in code from inside it, and the app keeps its X-Client. */
+        PosApi.Tenancy.AccountLocator.Forget();
+        control.Forget();
+        var tenant = await locator.FindAsync(db, email, ct);
+        if (tenant is null)
+            return Results.Json(ApiError.Create("registration_failed", "Your business was created, but signing in failed. Use Forgot password with your email.",
+                "أُنشئت منشأتك لكن تعذّر تسجيل الدخول. استخدم «نسيت كلمة المرور»."), statusCode: 500);
+        logger.LogInformation("Self sign-up created client {Slug} for {Email}.", tenant.Slug, email);
+        http.Response.Headers["X-Client"] = tenant.Slug;
+        TenantContext.Current = tenant;
+        http.Items["tenant"] = tenant.Slug;
+        var challenge = await otp.IssueAsync(email, "register", ct, email, mobile);
+        var reply = await ChallengeAnswer(challenge, email, ct);
+        return Results.Ok(new { client = tenant.Slug, reply.challengeId, reply.expiresAtUtc, reply.devMode, reply.sentTo, reply.delivery });
     }
 
     /// <summary>
