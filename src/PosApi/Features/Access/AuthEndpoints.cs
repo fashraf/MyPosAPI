@@ -70,6 +70,7 @@ public static class AuthEndpoints
            Staying signed in (who am I, refresh, sign out) runs on every page load of every till, so it uses the
            normal per-user limit; under the strict one a reload burst signed people out (429 on /me). */
         group.MapPost("/register", RegisterAsync).RequireRateLimiting("auth");
+        group.MapPost("/register/verify", RegisterVerifyAsync).RequireRateLimiting("auth");
         group.MapPost("/login", RequestOtpAsync).RequireRateLimiting("auth");
         group.MapPost("/verify", VerifyOtpAsync).RequireRateLimiting("auth");
         group.MapPost("/passkey", PasskeyAsync).RequireRateLimiting("auth");
@@ -91,11 +92,11 @@ public static class AuthEndpoints
     /// address nobody controls cannot become a working account.
     /// </summary>
     /// <summary>The account a self sign-up acts as (shown as "Self sign-up" in Ayn's audit).</summary>
-    private sealed class SignUpActor(string email) : ICurrentUser
+    private sealed class SignUpActor(string email, string origin) : ICurrentUser
     {
         public bool IsAuthenticated => true;
         public string UserId => "0";
-        public string Username => $"Self sign-up ({email})";
+        public string Username => $"{(origin == "app" ? "App" : "Web")} sign-up ({email})";
         public string RoleId => "signup";
         public IReadOnlySet<string> Permissions { get; } = new HashSet<string>();
         public IReadOnlySet<string> BranchIds { get; } = new HashSet<string>();
@@ -110,18 +111,22 @@ public static class AuthEndpoints
         return $"{(letters.Length >= 3 ? letters : "biz")}{Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(2)).ToLowerInvariant()}";
     }
 
+    /// <summary>Where a sign-up came from: the Nazad POS app (its WebView adds NazadPOSApp/x.y.z) or the website.</summary>
+    private static string Origin(HttpContext http) =>
+        (http.Request.Headers.UserAgent.ToString().Contains("NazadPOSApp", StringComparison.OrdinalIgnoreCase)) ? "app" : "web";
+
     /// <summary>
-    /// Sign-up creates a NEW client: its own database, company, first branch and owner (a trial), exactly like
-    /// "Add client" in Ayn. (It used to add the business to whichever client answered the sign-in address.)
+    /// Sign-up, step 1: checks the details and that the email and mobile are free on the whole platform, keeps the
+    /// request (password already hashed) and emails a code. NOTHING is created yet: no database for an address
+    /// nobody has proven they own.
     /// </summary>
     private static async Task<IResult> RegisterAsync(
         RegisterRequest request,
         ControlStore control,
-        ClientMetrics metrics,
-        IAuthStore store,
-        IOtpService otp,
         IDb db,
-        IConfiguration config,
+        IPasswordHasher hasher,
+        PosApi.Features.Notifications.Notifier notifier,
+        IOptions<AuthOptions> authOptions,
         HttpContext http,
         ILogger<Program> logger,
         CancellationToken ct)
@@ -137,10 +142,59 @@ public static class AuthEndpoints
         if (string.IsNullOrEmpty(request.Owner.Password) || request.Owner.Password.Length < 8) fieldErrors["owner.password"] = ["Use a password of at least 8 characters."];
         var vat = request.Tax.IsVatRegistered ? request.Tax.VatNumber?.Trim() : null;
         if (!string.IsNullOrEmpty(vat) && !System.Text.RegularExpressions.Regex.IsMatch(vat, @"^3\d{13}3$")) fieldErrors["tax.vatNumber"] = ["A Saudi VAT number is 15 digits beginning and ending with 3."];
+        var cr = request.Tax.IsVatRegistered ? request.Tax.CrNumber?.Trim() : null;
+        if (!string.IsNullOrEmpty(cr) && !System.Text.RegularExpressions.Regex.IsMatch(cr, @"^\d{10}$")) fieldErrors["tax.crNumber"] = ["A CR number is 10 digits."];
         if (fieldErrors.Count > 0)
             return Results.BadRequest(ApiError.Create("validation_failed", "Some details are missing or not right.", "بعض البيانات ناقصة أو غير صحيحة.", fieldErrors));
 
-        /* Email and mobile are sign-in names: used once on the whole platform. */
+        /* Email and mobile are sign-in names: used once on the whole platform (every client and Ayn). */
+        var taken = await SignInNameTakenAsync(http, control, db, email, mobile, ct);
+        if (taken is not null) return taken;
+
+        await using var c = await control.OpenAsync(ct);
+        var q = control.Query(c);
+        var now = DateTime.UtcNow;
+        /* At most 5 codes an hour for one address; asking again replaces the previous request. */
+        var recent = await q.Query("control.signup_request").Where("email", email).Where("created_at_utc", ">", now.AddHours(-1)).CountAsync<int>(cancellationToken: ct);
+        if (recent >= 5)
+            return Results.Json(ApiError.Create("too_many_requests", "Too many sign-up codes for this email. Try again in an hour.", "طلبات كثيرة لهذا البريد. حاول بعد ساعة."), statusCode: 429);
+        await q.Query("control.signup_request").Where("email", email).WhereNull("completed_at_utc").WhereNull("superseded_at_utc")
+            .UpdateAsync(new Dictionary<string, object?> { ["superseded_at_utc"] = now }, cancellationToken: ct);
+
+        var o = authOptions.Value;
+        var code = string.Concat(Enumerable.Range(0, Math.Clamp(o.OtpLength, 4, 8)).Select(_ => System.Security.Cryptography.RandomNumberGenerator.GetInt32(0, 10)));
+        var (codeHash, codeSalt) = hasher.Hash(code);
+        var (pwHash, pwSalt) = hasher.Hash(request.Owner.Password!);
+        var requestId = Guid.NewGuid().ToString("N");
+        var expires = now.AddMinutes(Math.Max(1, o.OtpValidMinutes));
+        var payload = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            ownerName = $"{request.Owner.FirstName} {request.Owner.LastName}".Trim(), nameEn = request.Business.NameEn.Trim(), nameAr = request.Business.NameAr.Trim(),
+            businessType = request.Business.BusinessType, category = request.Business.BusinessCategory, city = request.Business.City, cr, vat,
+        });
+        var origin = Origin(http);
+        await q.Query("control.signup_request").InsertAsync(new Dictionary<string, object?>
+        {
+            ["request_id"] = requestId, ["email"] = email, ["phone"] = mobile, ["payload_json"] = payload, ["password_hash"] = pwHash, ["password_salt"] = pwSalt,
+            ["code_hash"] = codeHash, ["code_salt"] = codeSalt, ["attempts"] = 0, ["created_via"] = origin,
+            ["ip_address"] = http.Connection.RemoteIpAddress?.ToString(), ["created_at_utc"] = now, ["expires_at_utc"] = expires,
+        }, cancellationToken: ct);
+
+        /* The code, from the platform's default email account (the business does not exist yet). */
+        TenantContext.Current = null;
+        var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Otp(request.Business.NameEn.Trim(), code, Math.Max(1, o.OtpValidMinutes), false, expires);
+        var sent = await notifier.EmailAsync("signup", email, subject, html, requestId, ct);
+        logger.LogInformation("Sign-up code for {Email} ({Origin}): {Status}.", email, origin, sent.Status);
+        return Results.Ok(new
+        {
+            challengeId = requestId, expiresAtUtc = expires, devMode = false, sentTo = Mask(email),
+            delivery = new { status = sent.Ok ? "sent" : "failed", error = sent.Ok ? null : sent.Error },
+        });
+    }
+
+    /// <summary>409 when the email or mobile already signs in somewhere on the platform, else null.</summary>
+    private static async Task<IResult?> SignInNameTakenAsync(HttpContext http, ControlStore control, IDb db, string email, string? mobile, CancellationToken ct)
+    {
         var locator = http.RequestServices.GetRequiredService<PosApi.Tenancy.AccountLocator>();
         PosApi.Tenancy.AccountLocator.Forget();
         TenantContext.Current = null;
@@ -149,39 +203,107 @@ public static class AuthEndpoints
                 "يوجد حساب مسجّل بهذا البريد. سجّل الدخول أو استخدم «نسيت كلمة المرور»."), statusCode: StatusCodes.Status409Conflict);
         if (mobile is not null && await locator.FindAsync(db, mobile, ct) is not null)
             return Results.Json(ApiError.Create("mobile_taken", "An account already exists for that mobile number.", "يوجد حساب مسجّل بهذا الرقم."), statusCode: StatusCodes.Status409Conflict);
+        return null;
+    }
 
-        var ownerName = $"{request.Owner.FirstName} {request.Owner.LastName}".Trim();
+    /// <summary>
+    /// Sign-up, step 2: the emailed code is right → a NEW client is created (its own database, a fresh start with only
+    /// the program's lookup data, Trial plan), the person becomes its owner with the password they chose, and they are
+    /// signed in to it. The request can be used once.
+    /// </summary>
+    private static async Task<IResult> RegisterVerifyAsync(
+        OtpRequest request,
+        ControlStore control,
+        ClientMetrics metrics,
+        IAuthStore store,
+        IDb db,
+        IPasswordHasher hasher,
+        IJwtTokenService tokens,
+        IOptions<AuthOptions> authOptions,
+        IConfiguration config,
+        HttpContext http,
+        ILogger<Program> logger,
+        CancellationToken ct)
+    {
+        IResult Bad(string code, string en, string ar, int status = 400) => Results.Json(ApiError.Create(code, en, ar), statusCode: status);
+        if (string.IsNullOrWhiteSpace(request.ChallengeId) || string.IsNullOrWhiteSpace(request.Code))
+            return Bad("code_required", "Enter the code from the email.", "أدخل الرمز المرسل بالبريد.");
+
+        Dictionary<string, object?>? row;
+        await using (var c = await control.OpenAsync(ct))
+            row = (await control.Query(c).Query("control.signup_request").Where("request_id", request.ChallengeId.Trim()).GetAsync(cancellationToken: ct))
+                .Cast<IDictionary<string, object?>>().Select(r => new Dictionary<string, object?>(r)).FirstOrDefault();
+        if (row is null || row["completed_at_utc"] is not null || row["superseded_at_utc"] is not null)
+            return Bad("signup_not_found", "This code is no longer valid. Start the sign-up again.", "هذا الرمز لم يعد صالحًا. ابدأ التسجيل من جديد.");
+        if (Convert.ToDateTime(row["expires_at_utc"]) < DateTime.UtcNow)
+            return Bad("code_expired", "The code has expired. Ask for a new one.", "انتهت صلاحية الرمز. اطلب رمزًا جديدًا.", 410);
+        var attempts = Convert.ToInt32(row["attempts"]);
+        if (attempts >= 5) return Bad("too_many_attempts", "Too many wrong codes. Ask for a new one.", "محاولات خاطئة كثيرة. اطلب رمزًا جديدًا.", 429);
+        if (!hasher.Verify(request.Code.Trim(), (string)row["code_hash"]!, (string)row["code_salt"]!))
+        {
+            await using var c = await control.OpenAsync(ct);
+            await control.Query(c).Query("control.signup_request").Where("request_id", row["request_id"]).UpdateAsync(new Dictionary<string, object?> { ["attempts"] = attempts + 1 }, cancellationToken: ct);
+            return Bad("invalid_code", $"That code is not correct. {4 - attempts} tries left.", $"الرمز غير صحيح. تبقّى {4 - attempts} محاولات.");
+        }
+
+        /* Claim the request (only one tab or device can turn it into a client). */
+        var requestId = (string)row["request_id"]!;
+        await using (var c = await control.OpenAsync(ct))
+        {
+            var claimed = await control.Query(c).Query("control.signup_request").Where("request_id", requestId).WhereNull("completed_at_utc")
+                .UpdateAsync(new Dictionary<string, object?> { ["completed_at_utc"] = DateTime.UtcNow }, cancellationToken: ct);
+            if (claimed == 0) return Bad("signup_not_found", "This sign-up was already completed. Sign in instead.", "اكتمل هذا التسجيل مسبقًا. سجّل الدخول.");
+        }
+        async Task Release() { await using var c = await control.OpenAsync(CancellationToken.None); await control.Query(c).Query("control.signup_request").Where("request_id", requestId).UpdateAsync(new Dictionary<string, object?> { ["completed_at_utc"] = null }, cancellationToken: CancellationToken.None); }
+
+        var email = (string)row["email"]!;
+        var mobile = row["phone"] as string;
+        var taken = await SignInNameTakenAsync(http, control, db, email, mobile, ct);
+        if (taken is not null) { await Release(); return taken; }
+
+        using var payload = System.Text.Json.JsonDocument.Parse((string)row["payload_json"]!);
+        string P(string k) => payload.RootElement.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString()!.Trim() : "";
+        var origin = (string)row["created_via"]!;
         var body = new System.Text.Json.Nodes.JsonObject
         {
-            ["companyName"] = request.Business.NameEn.Trim(), ["companyNameAr"] = request.Business.NameAr.Trim(), ["slug"] = NewSlug(request.Business.NameEn),
-            ["createDatabase"] = true, ["trial"] = true, ["plan"] = "Trial", ["city"] = request.Business.City ?? "",
-            ["businessType"] = request.Business.BusinessType ?? "", ["industry"] = request.Business.BusinessCategory ?? "",
-            ["cr"] = request.Tax.IsVatRegistered ? request.Tax.CrNumber?.Trim() ?? "" : "", ["vat"] = vat ?? "",
-            ["adminName"] = ownerName.Length > 0 ? ownerName : email, ["adminEmail"] = email, ["adminPhone"] = mobile ?? "",
-            ["adminUsername"] = email, ["adminPassword"] = request.Owner.Password, ["notes"] = "Self sign-up",
+            ["companyName"] = P("nameEn"), ["companyNameAr"] = P("nameAr"), ["slug"] = NewSlug(P("nameEn")),
+            ["createDatabase"] = true, ["trial"] = true, ["plan"] = "Trial", ["city"] = P("city"),
+            ["businessType"] = P("businessType"), ["industry"] = P("category"), ["cr"] = P("cr"), ["vat"] = P("vat"),
+            ["adminName"] = P("ownerName").Length > 0 ? P("ownerName") : email, ["adminEmail"] = email, ["adminPhone"] = mobile ?? "",
+            ["adminUsername"] = email, ["notes"] = $"Self sign-up ({origin})",
         };
-        var actor = new SignUpActor(email);
-        var created = await PosApi.Features.SuperAdmin.ConsoleEndpoints.CreateAsync(body, control, metrics, store, db, config, actor, http, ct);
-        if (created is not Microsoft.AspNetCore.Http.HttpResults.Ok<object> && created is not IStatusCodeHttpResult { StatusCode: 200 })
+        var actor = new SignUpActor(email, origin);
+        var created = await PosApi.Features.SuperAdmin.ConsoleEndpoints.CreateClientCoreAsync(body, control, metrics, store, db, config, actor, http, origin, requestId, ct);
+        if (created is not IStatusCodeHttpResult { StatusCode: 200 })
         {
-            logger.LogWarning("Self sign-up for {Email} failed while creating the client.", email);
+            logger.LogWarning("Sign-up {RequestId} for {Email}: creating the client failed.", requestId, email);
+            await Release();
             return created;
         }
 
-        /* The new client: the code is sent in a sign-in code from inside it, and the app keeps its X-Client. */
+        /* Into the new client: the owner's password (hashed at step 1), then a session there. */
         PosApi.Tenancy.AccountLocator.Forget();
         control.Forget();
-        var tenant = await locator.FindAsync(db, email, ct);
+        var tenant = await http.RequestServices.GetRequiredService<PosApi.Tenancy.AccountLocator>().FindAsync(db, email, ct);
         if (tenant is null)
-            return Results.Json(ApiError.Create("registration_failed", "Your business was created, but signing in failed. Use Forgot password with your email.",
-                "أُنشئت منشأتك لكن تعذّر تسجيل الدخول. استخدم «نسيت كلمة المرور»."), statusCode: 500);
-        logger.LogInformation("Self sign-up created client {Slug} for {Email}.", tenant.Slug, email);
-        http.Response.Headers["X-Client"] = tenant.Slug;
+            return Bad("registration_failed", "Your business was created, but signing in failed. Use Forgot password with your email.", "أُنشئت منشأتك لكن تعذّر تسجيل الدخول. استخدم «نسيت كلمة المرور».", 500);
         TenantContext.Current = tenant;
         http.Items["tenant"] = tenant.Slug;
-        var challenge = await otp.IssueAsync(email, "register", ct, email, mobile);
-        var reply = await ChallengeAnswer(challenge, email, ct);
-        return Results.Ok(new { client = tenant.Slug, reply.challengeId, reply.expiresAtUtc, reply.devMode, reply.sentTo, reply.delivery });
+        http.Response.Headers["X-Client"] = tenant.Slug;
+        await using var connection = await store.OpenAsync(ct);
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE core.app_user SET password_hash = @H, password_salt = @S WHERE LOWER(email) = @E",
+            new { H = (string)row["password_hash"]!, S = (string)row["password_salt"]!, E = email }, cancellationToken: ct));
+        var user = await store.FindByIdentifierAsync(connection, email, ct);
+        if (user is null) return Bad("registration_failed", "Your business was created, but signing in failed. Use Forgot password.", "أُنشئت منشأتك لكن تعذّر تسجيل الدخول.", 500);
+        http.Items["TypedName"] = email;
+        var permissions = await store.PermissionsAsync(connection, user.UserId, ct);
+        var branches = await store.BranchesAsync(connection, user.UserId, ct);
+        var session = await IssueSessionAsync(store, connection, tokens, user, permissions, branches, ct, request.RememberMe == true, authOptions.Value.RememberMeDays);
+        await using (var c = await control.OpenAsync(ct))
+            await control.Query(c).Query("control.signup_request").Where("request_id", requestId).UpdateAsync(new Dictionary<string, object?> { ["tenant_id"] = tenant.Id }, cancellationToken: ct);
+        logger.LogInformation("Sign-up {RequestId}: client {Slug} created for {Email} ({Origin}).", requestId, tenant.Slug, email, origin);
+        return Results.Ok(session);
     }
 
     /// <summary>

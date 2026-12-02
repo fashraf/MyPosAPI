@@ -173,6 +173,9 @@ public static class ConsoleEndpoints
             ["paymentMethods"] = new JsonArray(((r["payment_methods"] as string) ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(x => (JsonNode)x!).ToArray()),
             ["vatRate"] = Convert.ToInt32(r["vat_rate"] ?? 15), ["crNumber"] = r["cr_number"] as string, ["vatNumber"] = r["vat_number"] as string,
             ["registeredBy"] = r["registered_by"] as string, ["activatedBy"] = r["activated_by"] as string,
+            /* Where the client was made (ayn | web | app) and whether its database has its own login. */
+            ["createdVia"] = r.TryGetValue("created_via", out var via) ? via as string ?? "ayn" : "ayn",
+            ["dbIsolated"] = r.TryGetValue("db_isolated", out var iso) && iso is true, ["dbName"] = r["db_name"] as string,
             ["isTrial"] = isTrial, ["trialDays"] = r["trial_days"] is null ? null : Convert.ToInt32(r["trial_days"]),
             ["firstLoginOn"] = f?.FirstSaleAt?.ToString("yyyy-MM-dd"), ["lastRenewedOn"] = Dt(r["last_renewed_at_utc"])?.ToString("yyyy-MM-dd"),
             ["renewals"] = Convert.ToInt32(r["renewals"] ?? 0),
@@ -488,9 +491,19 @@ public static class ConsoleEndpoints
     /// The console's "Add client": the client and its address, its database (tested), every table prepared, the
     /// business with its first branch and the owner account, in one go. Each step that fails says which.
     /// </summary>
-    internal static async Task<IResult> CreateAsync(JsonObject body, ControlStore control, ClientMetrics metrics, IAuthStore store, IDb db,
-        IConfiguration config, ICurrentUser user, HttpContext http, CancellationToken ct)
+    private static Task<IResult> CreateAsync(JsonObject body, ControlStore control, ClientMetrics metrics, IAuthStore store, IDb db,
+        IConfiguration config, ICurrentUser user, HttpContext http, CancellationToken ct) =>
+        CreateClientCoreAsync(body, control, metrics, store, db, config, user, http, "ayn", null, ct);
+
+    /// <summary>
+    /// Creates a client: its own database (readable unique name, own login when the server allows), migrations, the
+    /// standard roles, the first branch and the owner. Used by Ayn (origin "ayn") and by verified self sign-up
+    /// (origin "web" or "app"). Nothing from any other client is copied: only the program's lookup data.
+    /// </summary>
+    internal static async Task<IResult> CreateClientCoreAsync(JsonObject body, ControlStore control, ClientMetrics metrics, IAuthStore store, IDb db,
+        IConfiguration config, ICurrentUser user, HttpContext http, string origin, string? signupRequestId, CancellationToken ct)
     {
+        var isolated = false;
         string S(string k) => body[k] is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : "";
         var name = S("companyName");
         var slug = S("slug").ToLowerInvariant();
@@ -500,11 +513,14 @@ public static class ConsoleEndpoints
         if (body["createDatabase"] is JsonValue cdv && cdv.TryGetValue<bool>(out var createDb) && createDb)
         {
             if (string.IsNullOrWhiteSpace(S("companyName"))) return Error(422, "name_required", "A company name is required.", "اسم الشركة مطلوب.");
-            var (dbName, dbError) = await PosApi.Observability.ObservabilityEndpoints.CreateClientDatabaseAsync(control, $"ayn_{clientGuid}", ct);
-            if (dbError is not null) return Error(422, "db_create_failed", dbError, "تعذر إنشاء قاعدة البيانات.");
+            /* Readable and unique: <business>_<6 hex>, e.g. najd_laundry_3f9a1c. */
+            var made = await PosApi.Observability.ObservabilityEndpoints.CreateClientDatabaseAsync(control,
+                PosApi.Observability.ObservabilityEndpoints.ReadableDbName(S("companyName")), ct);
+            if (made.Error is not null) return Error(422, "db_create_failed", made.Error, "تعذر إنشاء قاعدة البيانات.");
             var login = control.ServerLogin();
-            dbNode = new JsonObject { ["host"] = login.Host, ["port"] = login.Port, ["database"] = dbName, ["user"] = login.User, ["password"] = login.Password };
-            await Record(control, null, "database.create", "Created database", null, dbName, S("companyName"), user, http, ct);
+            isolated = made.Isolated;
+            dbNode = new JsonObject { ["host"] = login.Host, ["port"] = login.Port, ["database"] = made.Name, ["user"] = made.User, ["password"] = made.Password };
+            await Record(control, null, "database.create", "Created database", null, made.Name, made.Isolated ? "own login" : (made.Note ?? "shared login"), user, http, ct);
         }
         string D(string k) => dbNode[k]?.ToString()?.Trim() ?? "";
         var dbBody = new SuperAdminEndpoints.DbBody(D("host"), int.TryParse(D("port"), out var port) ? port : 5432, D("database"), D("user"), D("password"));
@@ -540,6 +556,8 @@ public static class ConsoleEndpoints
                 ["prices_include_vat"] = !(body["pricesIncludeVat"] is JsonValue pv && pv.TryGetValue<bool>(out var inc) && !inc),
                 ["cr_number"] = S("cr"), ["vat_number"] = S("vat"), ["registered_by"] = user.Username, ["updated_at_utc"] = DateTime.UtcNow,
                 ["client_guid"] = clientGuid, ["notes"] = S("notes") is { Length: > 0 } nt ? nt : null,
+                /* Where this client was made, and whether its database has its own login. */
+                ["created_via"] = origin, ["signup_request_id"] = signupRequestId, ["db_isolated"] = isolated,
             }, cancellationToken: ct);
         }
 

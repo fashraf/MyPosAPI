@@ -225,6 +225,7 @@ try
     builder.Services.Configure<PosApi.Tenancy.TenancyOptions>(builder.Configuration.GetSection(PosApi.Tenancy.TenancyOptions.Section));
     builder.Services.AddSingleton<PosApi.Tenancy.ControlStore>();
     builder.Services.AddSingleton<PosApi.Tenancy.AccountLocator>();
+    builder.Services.AddHostedService<PosApi.Tenancy.DatabaseLockdown>();
     builder.Services.AddSingleton<PosApi.Tenancy.ClientMetrics>();
     builder.Services.AddSingleton<PosApi.Observability.ErrorLog>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PosApi.Observability.ErrorLog>());

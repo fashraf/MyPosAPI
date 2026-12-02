@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
@@ -509,31 +510,75 @@ public static partial class ObservabilityEndpoints
 
     private static async Task<IResult> CreateDatabaseAsync(DatabaseBody body, ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct)
     {
-        var (name, error) = await CreateClientDatabaseAsync(control, body.Name, ct);
-        if (error is not null) return Results.Json(new { code = "db_create_failed", message = error, messageEn = error, messageAr = "تعذر إنشاء قاعدة البيانات." }, statusCode: 422);
+        var made = await CreateClientDatabaseAsync(control, body.Name, ct);
+        if (made.Error is not null) return Results.Json(new { code = "db_create_failed", message = made.Error, messageEn = made.Error, messageAr = "تعذر إنشاء قاعدة البيانات." }, statusCode: 422);
         var login = control.ServerLogin();
-        var audit = await ConsoleEndpoints.Record(control, null, "database.create", "Created database", null, name, null, user, http, ct);
-        return Results.Ok(new { ok = true, database = name, host = login.Host, port = login.Port, user = login.User, audit });
+        var audit = await ConsoleEndpoints.Record(control, null, "database.create", "Created database", null, made.Name, made.Isolated ? "own login" : "shared login", user, http, ct);
+        return Results.Ok(new { ok = true, database = made.Name, host = login.Host, port = login.Port, user = made.User, password = made.Isolated ? made.Password : null, isolated = made.Isolated, note = made.Note, audit });
     }
 
-    /// <summary>A new empty database on the control database's server, named ayn_&lt;guid&gt; (or the name given), owned by its user.</summary>
-    internal static async Task<(string Name, string? Error)> CreateClientDatabaseAsync(ControlStore control, string? wanted, CancellationToken ct)
+    /// <summary>
+    /// A readable, unique database name from the business name: najd_laundry_3f9a1c (letters, digits, underscores,
+    /// starting with a letter, at most 63 characters). Arabic-only names become client_3f9a1c.
+    /// </summary>
+    internal static string ReadableDbName(string? businessName)
     {
-        var name = string.IsNullOrWhiteSpace(wanted) ? $"ayn_{Guid.NewGuid():N}" : wanted.Trim().ToLowerInvariant();
-        if (!DbName().IsMatch(name)) return (name, "Database names use 3-63 lowercase letters, digits or underscores, starting with a letter.");
+        var ascii = new string((businessName ?? "").ToLowerInvariant().Select(ch => ch is >= 'a' and <= 'z' or >= '0' and <= '9' ? ch : '_').ToArray());
+        var core = System.Text.RegularExpressions.Regex.Replace(ascii, "_+", "_").Trim('_');
+        if (core.Length > 30) core = core[..30].TrimEnd('_');
+        if (core.Length < 3 || !char.IsAsciiLetterLower(core[0])) core = core.Length >= 3 ? $"c_{core}" : "client";
+        return $"{core}_{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
+    }
+
+    internal sealed record NewDatabase(string Name, string User, string Password, bool Isolated, string? Error, string? Note = null);
+
+    /// <summary>
+    /// A new empty database for one client. When the server allows it (PostgreSQL, login with CREATEROLE), the
+    /// database gets its OWN login that can open only that database (REVOKE ... FROM PUBLIC), so a client's
+    /// connection can never reach another client's data even through a bug. Otherwise it falls back to the shared
+    /// login and says so (Note), and Ayn shows the client as "shared login".
+    /// </summary>
+    internal static async Task<NewDatabase> CreateClientDatabaseAsync(ControlStore control, string? wanted, CancellationToken ct)
+    {
+        var name = string.IsNullOrWhiteSpace(wanted) ? ReadableDbName(null) : wanted.Trim().ToLowerInvariant();
         var login = control.ServerLogin();
+        if (!DbName().IsMatch(name)) return new(name, login.User, login.Password, false, "Database names use 3-63 lowercase letters, digits or underscores, starting with a letter.");
         try
         {
             await using var c = await control.OpenAsync(ct);
-            var exists = await c.ExecuteScalarAsync<int?>(control.Provider.Name == "postgres"
+            var postgres = control.Provider.Name == "postgres";
+            var exists = await c.ExecuteScalarAsync<int?>(postgres
                 ? "SELECT 1 FROM pg_database WHERE datname = @name" : "SELECT 1 FROM sys.databases WHERE name = @name", new { name });
-            if (exists == 1) return (name, $"A database named {name} already exists.");
+            if (exists == 1) return new(name, login.User, login.Password, false, $"A database named {name} already exists.");
+            if (postgres)
+            {
+                var role = name.Length > 59 ? name[..59] + "_app" : name + "_app";
+                var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+                try
+                {
+                    /* Names are checked above (letters, digits, underscore) and the password is hex: safe to inline. */
+                    await c.ExecuteAsync($"CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}' NOSUPERUSER NOCREATEDB NOCREATEROLE");
+                    await c.ExecuteAsync($"GRANT \"{role}\" TO CURRENT_USER");
+                    await c.ExecuteAsync($"CREATE DATABASE \"{name}\" OWNER \"{role}\" ENCODING 'UTF8' TEMPLATE template0");
+                    await c.ExecuteAsync($"REVOKE ALL ON DATABASE \"{name}\" FROM PUBLIC");
+                    await c.ExecuteAsync($"GRANT CONNECT ON DATABASE \"{name}\" TO \"{role}\"");
+                    return new(name, role, password, true, null);
+                }
+                catch (Exception ex) when (ex.Message.Contains("permission denied", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("must have", StringComparison.OrdinalIgnoreCase))
+                {
+                    /* No CREATEROLE: undo a half-made role and fall back to the shared login. */
+                    try { await c.ExecuteAsync($"DROP ROLE IF EXISTS \"{role}\""); } catch (Exception) { /* nothing was made */ }
+                    await c.ExecuteAsync(control.Provider.Dialect.CreateDatabase(name, login.User));
+                    return new(name, login.User, login.Password, false, null,
+                        $"The database uses the shared login (no separate login: {ex.Message}). To give every new client its own login, run in pgAdmin: ALTER ROLE {login.User} CREATEROLE;");
+                }
+            }
             await c.ExecuteAsync(control.Provider.Dialect.CreateDatabase(name, login.User));
-            return (name, null);
+            return new(name, login.User, login.Password, false, null);
         }
         catch (Exception ex)
         {
-            return (name, $"Could not create database {name}: {ex.Message}. The database user needs permission to create databases (pgAdmin: ALTER ROLE {login.User} CREATEDB;).");
+            return new(name, login.User, login.Password, false, $"Could not create database {name}: {ex.Message}. The database user needs permission to create databases (pgAdmin: ALTER ROLE {login.User} CREATEDB;).");
         }
     }
 

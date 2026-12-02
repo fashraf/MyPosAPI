@@ -22,6 +22,16 @@ public static class UserAccountEndpoints
         string RoleId, string? Status, string? Password, List<string>? BranchIds, RoleBody? Role,
         string? PreviousUsername = null, string? Passkey = null);
 
+    /// <summary>The mobile saved now for the person matched by previous email or username (null for a new person).</summary>
+    private static async Task<string?> CurrentPhoneAsync(IDb db, string previousEmail, string previousUsername, CancellationToken ct)
+    {
+        await using var conn = await db.OpenAsync(ct);
+        var q = db.Query(conn).Query("core.app_user").Select("phone");
+        q = previousEmail.Length > 0 ? q.WhereRaw("LOWER(email) = ?", previousEmail) : q.WhereRaw("LOWER(username) = ?", previousUsername);
+        if (previousEmail.Length == 0 && previousUsername.Length == 0) return null;
+        return (await q.GetAsync<string?>(cancellationToken: ct)).FirstOrDefault();
+    }
+
     /// <summary>A 4-digit passkey that is not trivially guessable (1111, 1234, 4321 …).</summary>
     public static bool IsWeakPasskey(string pin) =>
         pin.Distinct().Count() == 1 || "01234567890".Contains(pin, StringComparison.Ordinal) || "09876543210".Contains(pin, StringComparison.Ordinal);
@@ -59,11 +69,14 @@ public static class UserAccountEndpoints
             TenantContext.Current = tenant;
             if (used is not null) return Results.ValidationProblem(new Dictionary<string, string[]> { ["email"] = [$"This email is already used ({used})."] });
         }
-        /* A mobile is a sign-in name too, so it must not belong to someone at another client. */
-        if (control is not null && tenant is not null && phone is not null && services.GetService<PosApi.Tenancy.AccountLocator>() is { } locator)
+        /* A mobile is a sign-in name too, so it must not belong to someone at another client. Checked only when it
+           changes: an unchanged number never blocks saving a name or a username. */
+        var phoneBefore = await CurrentPhoneAsync(db, (body.PreviousEmail ?? email).Trim().ToLowerInvariant(), previousUsername, ct);
+        var phoneChanged = phone is not null && PosApi.Tenancy.AccountLocator.MobileKey(phone) != PosApi.Tenancy.AccountLocator.MobileKey(phoneBefore);
+        if (phoneChanged && control is not null && tenant is not null && services.GetService<PosApi.Tenancy.AccountLocator>() is { } locator)
         {
             PosApi.Tenancy.AccountLocator.Forget();
-            var owner = await locator.FindAsync(db, phone, ct);
+            var owner = await locator.FindAsync(db, phone!, ct);
             TenantContext.Current = tenant;
             if (owner is not null && owner.Id != tenant.Id)
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["phone"] = ["This mobile number is already used at another business."] });
