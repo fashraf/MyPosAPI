@@ -61,6 +61,89 @@ public static class EmailTemplates
                    $"Use this code to sign in to <b>{E(business)}</b>. It expires in {minutes} minutes{untilEn}. Never share it with anyone.", CodeBox(code), $"{code} · {business}"));
     }
 
+    /// <summary>What a new client gets: shown in the activation email, two per row, English with Arabic under it.</summary>
+    private static readonly (string Icon, string Tint, string En, string EnLine, string Ar, string ArLine)[] Features =
+    [
+        ("🧾", "#e0f2fe", "Point of Sale & Orders", "Fast checkout, dine-in tables, takeaway and delivery, split bills and every payment type.",
+                           "نقطة البيع والطلبات", "دفع سريع، طاولات داخلية، سفري وتوصيل، تقسيم الفاتورة وكل طرق الدفع."),
+        ("🚚", "#fef3c7", "Logistics & Dispatch", "Kitchen screens, collection and dispatch boards, drivers and live order status.",
+                           "الخدمات اللوجستية والتوصيل", "شاشات المطبخ، لوحات الاستلام والتوصيل، السائقون وحالة الطلب لحظيًا."),
+        ("👥", "#ede9fe", "User Management", "Roles and permissions, branch access, quick passkey sign-in on the till.",
+                           "إدارة المستخدمين", "الأدوار والصلاحيات، الوصول حسب الفرع، ودخول سريع برمز على نقطة البيع."),
+        ("📦", "#dcfce7", "Inventory & Ingredients", "Stock in every branch, recipes, receiving, vendors and low-stock alerts.",
+                           "المخزون والمكونات", "مخزون كل فرع، الوصفات، الاستلام، الموردون وتنبيهات نقص المخزون."),
+        ("📊", "#fee2e2", "Finance & Reports", "Live dashboard, sales, profit and loss, sessions and cash-up reports.",
+                           "المالية والتقارير", "لوحة مباشرة، المبيعات، الأرباح والخسائر، الورديات وتقارير إقفال الصندوق."),
+        ("🏛️", "#e0e7ff", "ZATCA e-Invoicing", "Phase 2 ready: QR invoices, credit notes and reporting handled for you.",
+                           "الفوترة الإلكترونية (زاتكا)", "جاهز للمرحلة الثانية: فواتير برمز QR وإشعارات دائنة وإرسال تلقائي."),
+        ("❤️", "#fce7f3", "Customers & Offers", "Customer profiles, discounts, combos and promotions that apply themselves.",
+                           "العملاء والعروض", "ملفات العملاء، الخصومات، الوجبات المجمعة والعروض التي تُطبَّق تلقائيًا."),
+        ("📱", "#f1f5f9", "Branches & Mobile App", "Every branch in one place, POS on Android phones, keeps selling offline.",
+                           "الفروع وتطبيق الجوال", "كل الفروع في مكان واحد، نقطة بيع على جوالات أندرويد، وتعمل دون اتصال."),
+    ];
+
+    private static string FeatureCell((string Icon, string Tint, string En, string EnLine, string Ar, string ArLine) f) =>
+        "<td class=\"fcol\" width=\"50%\" valign=\"top\" style=\"padding:6px\">"
+        + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border:1px solid " + Line + ";border-radius:10px;background:#ffffff\"><tr><td style=\"padding:14px\">"
+        + "<div style=\"width:36px;height:36px;line-height:36px;text-align:center;border-radius:9px;background:" + f.Tint + ";font-size:18px;margin-bottom:8px\">" + f.Icon + "</div>"
+        + "<div dir=\"ltr\" style=\"font-size:14px;font-weight:700;color:" + Ink + "\">" + E(f.En) + "</div>"
+        + "<div dir=\"ltr\" style=\"font-size:12px;line-height:1.55;color:" + Quiet + ";margin-top:2px\">" + E(f.EnLine) + "</div>"
+        + "<div dir=\"rtl\" style=\"text-align:right;border-top:1px dashed " + Line + ";margin-top:9px;padding-top:8px;font-size:14px;font-weight:700;color:" + Ink + "\">" + E(f.Ar) + "</div>"
+        + "<div dir=\"rtl\" style=\"text-align:right;font-size:12px;line-height:1.7;color:" + Quiet + ";margin-top:2px\">" + E(f.ArLine) + "</div>"
+        + "</td></tr></table></td>";
+
+    /// <summary>
+    /// The sign-up email: the activation code first (someone is waiting on the code screen), then what activates with it,
+    /// as a two-column grid of feature cards, each in English and Arabic. Stacks to one column on phones.
+    /// </summary>
+    public static (string Subject, string Html) SignUp(string business, string ownerName, string code, int minutes, DateTime expiresAtUtc, int trialDays)
+    {
+        var until = expiresAtUtc.AddHours(3).ToString("HH:mm", CultureInfo.InvariantCulture);
+        var grid = new StringBuilder();
+        for (var i = 0; i < Features.Length; i += 2)
+            grid.Append("<tr>").Append(FeatureCell(Features[i])).Append(i + 1 < Features.Length ? FeatureCell(Features[i + 1]) : "<td class=\"fcol\" width=\"50%\"></td>").Append("</tr>");
+
+        var html =
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            + "<style>@media only screen and (max-width:520px){.fcol{display:block!important;width:100%!important;box-sizing:border-box}.pad{padding-left:16px!important;padding-right:16px!important}}</style></head>"
+            + "<body style=\"margin:0;padding:0;background:#eef2f7;font-family:Segoe UI,Tahoma,Arial,sans-serif;color:" + Ink + "\">"
+            + "<div style=\"display:none;max-height:0;overflow:hidden;opacity:0\">" + E($"{code} · Activate {business} · {trialDays}-day free trial") + "</div>"
+            + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#eef2f7;padding:24px 10px\"><tr><td align=\"center\">"
+            + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:620px;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid " + Line + "\">"
+            /* Header: the platform, since the business is brand new. */
+            + "<tr><td class=\"pad\" style=\"background:linear-gradient(135deg,#0f2030,#1e3a8a);background-color:#0f2030;padding:26px 28px;color:#ffffff\">"
+            + "<div style=\"font-size:22px;font-weight:800;letter-spacing:.5px\">Nazad <span style=\"font-weight:400;opacity:.75\">· نزاد</span></div>"
+            + "<div style=\"font-size:13px;opacity:.8;margin-top:4px\">More than a POS — your whole business, one place · أكثر من نقطة بيع</div></td></tr>"
+            /* The code. */
+            + "<tr><td class=\"pad\" style=\"padding:26px 28px 8px;text-align:center\">"
+            + "<div style=\"font-size:13px;color:" + Quiet + "\">Your activation code · رمز التفعيل</div>"
+            + CodeBox(code)
+            + "<div style=\"font-size:12px;color:" + Quiet + "\">Valid for " + minutes + " minutes (until " + until + " Riyadh time) · صالح لمدة " + minutes + " دقائق (حتى " + until + ")</div></td></tr>"
+            /* Welcome, both languages side by side. */
+            + "<tr><td class=\"pad\" style=\"padding:18px 22px 4px\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr>"
+            + "<td class=\"fcol\" width=\"50%\" valign=\"top\" dir=\"ltr\" style=\"padding:6px\"><div style=\"font-size:18px;font-weight:700\">Welcome, " + E(ownerName) + "</div>"
+            + "<div style=\"font-size:13px;line-height:1.7;color:" + Ink + ";margin-top:4px\">Enter the code to activate <b>" + E(business) + "</b>. Your business gets its own private space and every feature below is switched on.</div></td>"
+            + "<td class=\"fcol\" width=\"50%\" valign=\"top\" dir=\"rtl\" style=\"padding:6px;text-align:right\"><div style=\"font-size:18px;font-weight:700\">أهلًا " + E(ownerName) + "</div>"
+            + "<div style=\"font-size:13px;line-height:1.9;color:" + Ink + ";margin-top:4px\">أدخل الرمز لتفعيل <b>" + E(business) + "</b>. تحصل منشأتك على مساحة خاصة بها وتُفعَّل جميع المزايا أدناه.</div></td>"
+            + "</tr></table></td></tr>"
+            /* Trial banner. */
+            + "<tr><td class=\"pad\" style=\"padding:10px 28px\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px\"><tr>"
+            + "<td dir=\"ltr\" style=\"padding:12px 14px;font-size:13px;color:#065f46\"><b>🎁 " + trialDays + "-day free trial</b> of every feature. No card needed.</td>"
+            + "<td dir=\"rtl\" style=\"padding:12px 14px;font-size:13px;color:#065f46;text-align:right\"><b>تجربة مجانية " + trialDays + " يومًا</b> لكل المزايا، دون بطاقة.</td></tr></table></td></tr>"
+            /* Features. */
+            + "<tr><td class=\"pad\" style=\"padding:16px 22px 4px\"><div style=\"font-size:12px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:" + Quiet + ";padding:0 6px 6px\">What activates · ما الذي يُفعَّل</div>"
+            + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">" + grid + "</table></td></tr>"
+            /* Next. */
+            + "<tr><td class=\"pad\" style=\"padding:14px 28px 24px\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:" + Soft + ";border-radius:10px\"><tr>"
+            + "<td class=\"fcol\" width=\"50%\" dir=\"ltr\" style=\"padding:12px 14px;font-size:12px;line-height:1.7;color:" + Quiet + "\">After you sign in, tap the <b style=\"color:#1e3a8a\">?</b> Help button at the top right for a short tour of each screen.</td>"
+            + "<td class=\"fcol\" width=\"50%\" dir=\"rtl\" style=\"padding:12px 14px;font-size:12px;line-height:1.9;color:" + Quiet + ";text-align:right\">بعد الدخول، اضغط زر المساعدة <b style=\"color:#1e3a8a\">؟</b> أعلى الشاشة لجولة قصيرة في كل شاشة.</td>"
+            + "</tr></table>"
+            + "<div style=\"font-size:11px;color:#9ca3af;text-align:center;margin-top:14px\">If you did not sign up, ignore this email; nothing is created without the code. · إذا لم تقم بالتسجيل فتجاهل هذه الرسالة.</div></td></tr>"
+            + "<tr><td style=\"background:" + Soft + ";padding:14px 24px;font-size:12px;color:" + Quiet + ";text-align:center\"><a href=\"https://nazadapp.com\" style=\"color:" + Quiet + ";text-decoration:none\">Powered by <b>Nazad</b> · مقدم من نزاد</a></td></tr>"
+            + "</table></td></tr></table></body></html>";
+        return ($"{code} is your activation code · {business}", html);
+    }
+
     public static (string Subject, string Html) Test(string business, string account) =>
         ($"Test email · {business}", Frame(business, "البريد يعمل", "Email is working",
             "هذه رسالة تجريبية من نقطة البيع.", $"This is a test message. Sent through: {E(account)}."));

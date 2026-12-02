@@ -851,6 +851,8 @@ public static class ConsoleEndpoints
         return cycle == "annual" && row["annual_h"] is not null ? L(row["annual_h"]) / 12 : row["monthly_h"] is null ? 0 : L(row["monthly_h"]);
     }
 
+    internal static Task<int> TrialDaysAsync(ControlStore control, CancellationToken ct) => TrialDays(control, ct);
+
     private static async Task<int> TrialDays(ControlStore control, CancellationToken ct)
     {
         await using var c = await control.OpenAsync(ct);
