@@ -182,7 +182,9 @@ public static class AuthEndpoints
 
         /* The code, from the platform's default email account (the business does not exist yet). */
         TenantContext.Current = null;
-        var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Otp(request.Business.NameEn.Trim(), code, Math.Max(1, o.OtpValidMinutes), false, expires);
+        var trialDays = await PosApi.Features.SuperAdmin.ConsoleEndpoints.TrialDaysAsync(control, ct);
+        var ownerFull = $"{request.Owner.FirstName} {request.Owner.LastName}".Trim();
+        var (subject, html) = PosApi.Features.Notifications.EmailTemplates.SignUp(request.Business.NameEn.Trim(), ownerFull.Length > 0 ? ownerFull : request.Business.NameEn.Trim(), code, Math.Max(1, o.OtpValidMinutes), expires, trialDays);
         var sent = await notifier.EmailAsync("signup", email, subject, html, requestId, ct);
         logger.LogInformation("Sign-up code for {Email} ({Origin}): {Status}.", email, origin, sent.Status);
         return Results.Ok(new
