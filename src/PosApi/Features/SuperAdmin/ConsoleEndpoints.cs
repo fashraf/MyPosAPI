@@ -346,6 +346,7 @@ public static class ConsoleEndpoints
                 name = (u["name_en"] as string) ?? (u["name_ar"] as string), username = u["username"] as string, email = u["email"] as string, mobile = u["phone"] as string,
                 role = roles.GetValueOrDefault((string?)u["role_id"] ?? "", (string?)u["role_id"] ?? ""), branchId = (string?)null, branchName = (string?)null,
                 lastLoginAt = u.TryGetValue("last_login_at_utc", out var ll) ? Dt(ll) : null, status = (u["status"] as string) ?? "active",
+                hasPassword = u["password_hash"] is string ph && ph.Length > 0,
             }).ToList();
         }, db);
 
@@ -850,7 +851,7 @@ public static class ConsoleEndpoints
         saved is string v && !string.IsNullOrWhiteSpace(v) ? v : (string.IsNullOrWhiteSpace(fallback) ? null : fallback);
 
     /// <summary>Where a sale was taken (web or app, which device and versions), from its stored document.</summary>
-    private static System.Text.Json.Nodes.JsonNode? SourceOf(IDictionary<string, object?> sale)
+    internal static System.Text.Json.Nodes.JsonNode? SourceOf(IDictionary<string, object?> sale)
     {
         try
         {
