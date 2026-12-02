@@ -55,6 +55,28 @@ public static class BusinessEndpoints
             return Results.NoContent();
         }).RequireAuthorization(PermissionPolicy.For("company.edit")).WithTags("Business");
 
+        /* The client's plan, for the trial banner and the Help center: read from the control database, this client's row only. */
+        app.MapGet("/api/business/plan", async (PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
+        {
+            var tenant = PosApi.Tenancy.TenantContext.Current;
+            if (tenant is null) return Results.Ok(new { plan = (string?)null, isTrial = false, trialDays = (int?)null, startsUtc = (DateTime?)null, endsUtc = (DateTime?)null, daysLeft = (int?)null });
+            await using var c = await control.OpenAsync(ct);
+            var r = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id)
+                .Select("plan_code", "is_trial", "trial_days", "subscription_starts", "subscription_ends").GetAsync(cancellationToken: ct))
+                .Cast<IDictionary<string, object?>>().FirstOrDefault();
+            DateTime? D(object? v) => v is DateTime d ? DateTime.SpecifyKind(d, DateTimeKind.Utc) : null;
+            var ends = D(r?["subscription_ends"]);
+            return Results.Ok(new
+            {
+                plan = r?["plan_code"] as string,
+                isTrial = r?["is_trial"] is true,
+                trialDays = r?["trial_days"] is null ? (int?)null : Convert.ToInt32(r["trial_days"]),
+                startsUtc = D(r?["subscription_starts"]),
+                endsUtc = ends,
+                daysLeft = ends is null ? (int?)null : (int)Math.Ceiling((ends.Value - DateTime.UtcNow).TotalDays),
+            });
+        }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
+
         app.MapGet("/api/business", async (IDb db, CancellationToken ct) =>
         {
             await using var conn = await db.OpenAsync(ct);
