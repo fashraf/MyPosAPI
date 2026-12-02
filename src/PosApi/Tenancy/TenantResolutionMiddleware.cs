@@ -46,7 +46,7 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next, IOptions<Te
         /* Sign-in and forgot password, before a client is known: find it from the email or mobile typed. */
         else if (HttpMethods.IsPost(http.Request.Method) && (path.Equals("/api/auth/login") || path.Equals("/api/auth/forgot-password")))
         {
-            var identifier = await PeekIdentifierAsync(http);
+            var identifier = await PeekIdentifierAsync(http, http.RequestAborted);
             if (identifier is not null)
             {
                 var db = http.RequestServices.GetRequiredService<PosApi.Data.IDb>();
@@ -69,13 +69,13 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next, IOptions<Te
     }
 
     /// <summary>Reads "identifier" from a small JSON body and rewinds it for the endpoint.</summary>
-    private static async Task<string?> PeekIdentifierAsync(HttpContext http)
+    private static async Task<string?> PeekIdentifierAsync(HttpContext http, CancellationToken ct)
     {
         if (http.Request.ContentLength is > 8192) return null;
         http.Request.EnableBuffering();
         try
         {
-            using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted);
+            using var doc = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
             foreach (var p in doc.RootElement.EnumerateObject())
                 if (string.Equals(p.Name, "identifier", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String)
                     return p.Value.GetString()?.Trim();

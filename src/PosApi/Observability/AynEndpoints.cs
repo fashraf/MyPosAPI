@@ -37,6 +37,7 @@ public static class AynEndpoints
         g.MapGet("/clients/{id:long}/orders/speed", (long id, ControlStore c, IDb db, int? days, CancellationToken ct) => OrderSpeedAsync(c, db, days, id, ct));
         g.MapGet("/sessions", SessionsAsync);
         g.MapPost("/clients/{id:long}/users/{userId:long}/status", UserStatusAsync);
+        g.MapPost("/clients/{id:long}/users/{userId:long}/sign-in", UserSignInAsync);
         g.MapGet("/zatca/clients", ZatcaFleetAsync);
         g.MapGet("/clients/{id:long}/zatca", (long id, ControlStore c, IDb db, CancellationToken ct) => InClientAsync(c, db, id, ct, (_, _) => ZatcaSetupEndpoints.GetSetupAsync(db, ct)));
         g.MapPut("/clients/{id:long}/zatca", (long id, ZatcaSetupEndpoints.SaveBody body, ControlStore c, IDb db, ICurrentUser u, CancellationToken ct) =>
@@ -319,14 +320,30 @@ public static class AynEndpoints
 
     /* ══════════════════════════════════════ order and printing speed ══ */
 
+    /// <summary>The client's devices as last reported (names and versions), from the control database.</summary>
+    private static async Task<List<IDictionary<string, object?>>> DevicesOf(ControlStore control, long tenantId, CancellationToken ct)
+    {
+        try
+        {
+            await using var c = await control.OpenAsync(ct);
+            return (await control.Query(c).Query("control.device_health").Where("tenant_id", tenantId).Select("device_id", "device_name", "app_version", "web_version")
+                .GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().ToList();
+        }
+        catch (Exception) { return []; }
+    }
+
     private static async Task<IResult> OrderSpeedAsync(ControlStore control, IDb db, int? days, long? clientId, CancellationToken ct)
     {
         var since = DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 1, 1, 30));
         var (ok, failed) = await EachAsync(db, await ClientsAsync(control, clientId, ct), async (cl, conn) => new
         {
             sales = await Rows(db, conn, f => f.Query("sales.sale").Where("sold_at_utc", ">=", since).Where("status", "<>", "voided")
-                .Select("invoice_no", "order_no", "order_type", "cashier_name", "total_h", "item_count", "sold_at_utc").OrderBy("sold_at_utc").Limit(20000), ct),
+                .Select("sale_id", "invoice_no", "order_no", "order_type", "cashier_name", "total_h", "item_count", "sold_at_utc", "document_json").OrderBy("sold_at_utc").Limit(20000), ct),
+            /* What was ordered (for the nested rows). */
+            lines = await Rows(db, conn, f => f.Query("sales.sale_line as l").Join("sales.sale as s", "s.sale_id", "l.sale_id").Where("s.sold_at_utc", ">=", since).Where("s.status", "<>", "voided")
+                .Select("l.sale_id", "l.line_no", "l.name_en", "l.name_ar", "l.quantity", "l.line_total_h", "l.options_text").OrderBy("l.sale_id", "l.line_no").Limit(100000), ct),
             events = await Rows(db, conn, f => f.Query("sales.order_event").Where("at_utc", ">=", since.AddMinutes(-5)).Select("invoice_no", "kind", "at_utc", "actor").Limit(50000), ct),
+            devices = await DevicesOf(control, cl.Id, ct),
             tickets = await Rows(db, conn, f => f.Query("sales.kitchen_ticket").Where("created_at_utc", ">=", since.AddMinutes(-5)).Select("invoice_no", "document_json", "created_at_utc").Limit(20000), ct),
         }, ct);
         static DateTime? Parse(JsonNode? n, string key) => n?[key]?.ToString() is string s && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var t) ? t : null;
@@ -335,6 +352,12 @@ public static class AynEndpoints
         {
             var ev = x.Value.events.GroupBy(e => L(e["invoice_no"])).ToDictionary(gr => gr.Key, gr => gr.ToList());
             var tk = x.Value.tickets.GroupBy(t => L(t["invoice_no"])).ToDictionary(gr => gr.Key, gr => gr.First());
+            var ln = x.Value.lines.GroupBy(l => L(l["sale_id"])).ToDictionary(gr => gr.Key, gr => gr.Select(l => new
+            {
+                name = (l["name_en"] as string) ?? (l["name_ar"] as string), qty = Convert.ToDouble(l["quantity"] ?? 0, CultureInfo.InvariantCulture),
+                totalH = L(l["line_total_h"]), options = l["options_text"] as string,
+            }).ToList());
+            var names = x.Value.devices.ToDictionary(d => (string)d["device_id"]!, d => d);
             DateTime? prev = null;
             return x.Value.sales.Select(s =>
             {
@@ -348,6 +371,11 @@ public static class AynEndpoints
                 var receipt = First("print_receipt"); var kitchenPrint = First("print_kitchen");
                 var started = Parse(doc, "startedAt"); var ready = Parse(doc, "readyAt"); var collected = Parse(doc, "collectedAt");
                 var gap = Sec(prev, placed); prev = placed;
+                var src = PosApi.Features.SuperAdmin.ConsoleEndpoints.SourceOf(s);
+                var deviceId = src?["deviceId"]?.ToString();
+                var dev = deviceId is null ? null : names.GetValueOrDefault(deviceId);
+                var printEvents = e.Where(z => ((string)z["kind"]!).StartsWith("print_", StringComparison.Ordinal))
+                    .Select(z => new { kind = (string)z["kind"]! == "print_kitchen" ? "Kitchen" : "Receipt", at = Dt(z["at_utc"]), by = z["actor"] as string }).OrderBy(z => z.at).ToList();
                 return new
                 {
                     clientId = Id(x.Client.Id), client = x.Client.Name, invoiceNo = inv, orderNo = s["order_no"] is null ? (int?)null : Convert.ToInt32(s["order_no"]),
@@ -357,7 +385,13 @@ public static class AynEndpoints
                     secondsSincePrevious = gap,
                     toReceiptPrint = Sec(placed, receipt), toKitchenPrint = Sec(placed, kitchenPrint), toKitchen = Sec(placed, kitchenSent),
                     waitBeforeStart = Sec(kitchenSent, started), prepare = Sec(started, ready), readyToCollected = Sec(ready, collected), total = Sec(placed, collected ?? ready),
-                    prints = e.Count(z => ((string)z["kind"]!).StartsWith("print_", StringComparison.Ordinal)),
+                    prints = printEvents.Count,
+                    /* Nested detail: what, who, from which device, printed or not. */
+                    lines = ln.GetValueOrDefault(L(s["sale_id"])) ?? [],
+                    channel = src?["channel"]?.ToString() ?? "web", deviceId,
+                    device = (dev?["device_name"] as string) ?? (deviceId is null ? null : "Device " + deviceId[..Math.Min(6, deviceId.Length)]),
+                    appVersion = (dev?["app_version"] as string) ?? (dev?["web_version"] as string),
+                    printed = printEvents.Count > 0, printLog = printEvents,
                 };
             });
         }).OrderByDescending(o => o.placedAt).ToList();
@@ -456,6 +490,57 @@ public static class AynEndpoints
         if (result is not Microsoft.AspNetCore.Http.HttpResults.Ok) return result;
         var audit = await ConsoleEndpoints.Record(control, id, body.Active ? "user.activate" : "user.deactivate",
             body.Active ? $"Activated user {name}" : $"Deactivated user {name}", before, body.Active ? "active" : "suspended", body.Reason, user, http, ct);
+        return Results.Ok(new { ok = true, audit });
+    }
+
+    public sealed record UserSignInBody(string? Email, string? Mobile, string? Password);
+
+    /// <summary>Change a client user's email, mobile or password from Ayn (when they cannot sign in).</summary>
+    private static async Task<IResult> UserSignInAsync(long id, long userId, UserSignInBody body, ControlStore control, IDb db, IPasswordHasher hasher, ICurrentUser user, HttpContext http, CancellationToken ct)
+    {
+        var email = body.Email?.Trim().ToLowerInvariant();
+        var mobile = body.Mobile?.Trim();
+        if (!string.IsNullOrEmpty(body.Password) && body.Password.Length < 8) return Fail(422, "weak_password", "Use at least 8 characters.");
+        if (!string.IsNullOrEmpty(email) && !email.Contains('@')) return Fail(422, "bad_email", "That email does not look right.");
+        string? name = null; var changed = new List<string>();
+        var result = await InClientAsync(control, db, id, ct, async (client, _) =>
+        {
+            await using var conn = await db.OpenAsync(ct);
+            var q = db.Query(conn);
+            var row = (await q.Query("core.app_user").Where("user_id", userId).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+            if (row is null) return Fail(404, "not_found", "That user does not exist at this client.");
+            name = (row["name_en"] as string) ?? (row["username"] as string);
+            var values = new Dictionary<string, object?> { ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = $"Ayn: {user.Username}" };
+            if (!string.IsNullOrEmpty(email) && !string.Equals(email, row["email"] as string, StringComparison.OrdinalIgnoreCase))
+            {
+                TenantContext.Current = null;
+                var used = await EmailInUseAsync(control, db, email, ct);
+                TenantContext.Current = client.Tenant;
+                if (used is not null) return Fail(409, "email_in_use", $"{email} is already used by {used}. Every email must be unique across Ayn and all clients.");
+                values["email"] = email; changed.Add("email");
+                if (string.Equals(row["username"] as string, row["email"] as string, StringComparison.OrdinalIgnoreCase)) values["username"] = email;
+            }
+            if (!string.IsNullOrEmpty(mobile) && mobile != row["phone"] as string)
+            {
+                var key = AccountLocator.MobileKey(mobile);
+                if (key is null) return Fail(422, "bad_mobile", "That mobile number does not look right.");
+                var others = (await q.Query("core.app_user").WhereNot("user_id", userId).WhereNotNull("phone").Select("phone").GetAsync<string>(cancellationToken: ct));
+                if (others.Any(p => AccountLocator.MobileKey(p) == key)) return Fail(409, "mobile_in_use", "Another user of this client already has that mobile number.");
+                values["phone"] = mobile; changed.Add("mobile");
+            }
+            if (!string.IsNullOrEmpty(body.Password))
+            {
+                var (hash, salt) = hasher.Hash(body.Password);
+                values["password_hash"] = hash; values["password_salt"] = salt; changed.Add("password");
+            }
+            if (changed.Count == 0) return Fail(422, "nothing_to_change", "Nothing was changed.");
+            await q.Query("core.app_user").Where("user_id", userId).UpdateAsync(values, cancellationToken: ct);
+            return Results.Ok();
+        });
+        if (result is not Microsoft.AspNetCore.Http.HttpResults.Ok) return result;
+        AccountLocator.Forget();
+        /* The audit says what changed, never the password itself. */
+        var audit = await ConsoleEndpoints.Record(control, id, "user.sign-in", $"Changed {string.Join(", ", changed)} for {name}", null, string.Join(", ", changed), null, user, http, ct);
         return Results.Ok(new { ok = true, audit });
     }
 
@@ -1014,7 +1099,7 @@ public static class AynEndpoints
 
     /* ══════════════════════════════════════ every email / SMS sent by every client ══ */
 
-    private static async Task<IResult> NotificationLogAsync(ControlStore control, IDb db, long? clientId, string? status, string? channel, int? days, int? take, string? account, CancellationToken ct)
+    private static async Task<IResult> NotificationLogAsync(ControlStore control, IDb db, long? clientId, string? status, string? channel, int? days, int? take, string? account, string? kind, string? q, CancellationToken ct)
     {
         var n = Math.Clamp(take ?? 300, 1, 2000);
         var since = DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 30, 1, 365));
@@ -1036,8 +1121,13 @@ public static class AynEndpoints
             error = r["error"], reference = r["reference"], provider = r["provider"], providerId = r["provider_id"], at = Dt(r["created_at_utc"]), durationMs = r["duration_ms"],
         })).ToList();
         object Count(IEnumerable<dynamic> xs) { var l = xs.ToList(); return new { total = l.Count, sent = l.Count(i => i.status == "sent"), failed = l.Count(i => i.status == "failed"), skipped = l.Count(i => i.status == "skipped") }; }
-        var items = all.Where(i => (string.IsNullOrWhiteSpace(status) || i.status == status) && (string.IsNullOrWhiteSpace(channel) || i.channel == channel))
-            .OrderByDescending(x => x.at).Take(n).ToList();
+        /* Search: recipient, subject, reference (an order or invoice number) or the reason it failed. */
+        bool Hit(object? v) => v is string str && str.Contains(q!.Trim(), StringComparison.OrdinalIgnoreCase);
+        var filtered = all.Where(i => (string.IsNullOrWhiteSpace(status) || i.status == status) && (string.IsNullOrWhiteSpace(channel) || i.channel == channel)
+                && (string.IsNullOrWhiteSpace(kind) || i.@event == kind)
+                && (string.IsNullOrWhiteSpace(q) || Hit(i.recipient) || Hit(i.subject) || Hit(i.reference) || Hit(i.error))).ToList();
+        var items = filtered.OrderByDescending(x => x.at).Take(n).ToList();
+        var sentMs = filtered.Where(i => i.status == "sent" && i.durationMs is not null).Select(i => Convert.ToDouble(i.durationMs, CultureInfo.InvariantCulture)).OrderBy(x => x).ToList();
         return Results.Ok(new
         {
             days = days ?? 30,
@@ -1050,6 +1140,11 @@ public static class AynEndpoints
                 lastAt = g.Max(i => i.at), lastFailure = g.Where(i => i.status == "failed").OrderByDescending(i => i.at).Select(i => i.error).FirstOrDefault(),
             }).OrderByDescending(x => x.lastAt).ToList(),
             byEvent = all.GroupBy(i => i.@event).Select(g => new { @event = g.Key, total = g.Count(), failed = g.Count(i => i.status == "failed") }).ToList(),
+            /* For the filtered set: how many, how fast, and the reasons things failed (grouped, most common first). */
+            matched = Count(filtered),
+            speed = new { medianMs = sentMs.Count == 0 ? (double?)null : sentMs[sentMs.Count / 2], slowestMs = sentMs.Count == 0 ? (double?)null : sentMs[^1] },
+            reasons = filtered.Where(i => i.status != "sent" && i.error is string).GroupBy(i => (string)i.error!)
+                .Select(g => new { reason = g.Key, count = g.Count(), lastAt = g.Max(i => i.at), channel = g.First().channel }).OrderByDescending(x => x.count).Take(10).ToList(),
             items, unreachable = failed,
         });
     }
