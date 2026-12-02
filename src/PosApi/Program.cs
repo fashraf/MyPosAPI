@@ -557,6 +557,7 @@ try
     app.MapFinanceEndpoints();
     app.MapReferenceEndpoints();
     app.MapInventoryEndpoints();
+    PosApi.Features.Catalog.StockLedger.Map(app);
     app.MapExpenseEndpoints();
     app.MapKitchenEndpoints();
     app.MapDiscountEndpoints();

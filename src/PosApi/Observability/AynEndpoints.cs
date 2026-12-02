@@ -38,6 +38,8 @@ public static class AynEndpoints
         g.MapGet("/sessions", SessionsAsync);
         g.MapPost("/clients/{id:long}/users/{userId:long}/status", UserStatusAsync);
         g.MapPost("/clients/{id:long}/users/{userId:long}/sign-in", UserSignInAsync);
+        g.MapGet("/clients/{id:long}/data-counts", DataCountsAsync);
+        g.MapPost("/clients/{id:long}/clear-data", ClearDataAsync);
         g.MapGet("/zatca/clients", ZatcaFleetAsync);
         g.MapGet("/clients/{id:long}/zatca", (long id, ControlStore c, IDb db, CancellationToken ct) => InClientAsync(c, db, id, ct, (_, _) => ZatcaSetupEndpoints.GetSetupAsync(db, ct)));
         g.MapPut("/clients/{id:long}/zatca", (long id, ZatcaSetupEndpoints.SaveBody body, ControlStore c, IDb db, ICurrentUser u, CancellationToken ct) =>
@@ -542,6 +544,93 @@ public static class AynEndpoints
         /* The audit says what changed, never the password itself. */
         var audit = await ConsoleEndpoints.Record(control, id, "user.sign-in", $"Changed {string.Join(", ", changed)} for {name}", null, string.Join(", ", changed), null, user, http, ct);
         return Results.Ok(new { ok = true, audit });
+    }
+
+    public sealed record ClearBody(bool Sales, bool Products, bool Store, bool Audit, string? Confirm);
+
+    /* What each choice removes. People, roles, branches and the company profile are never touched. */
+    private static readonly string[] SalesTables = ["sales.sale_payment", "sales.sale_line", "sales.order_event", "sales.kitchen_ticket", "sales.credit_note",
+        "sales.session_movement", "sales.session_audit", "sales.zatca_chain", "sales.sale", "sales.restaurant_session"];
+    private static readonly string[] SalesSeries = ["invoice", "daily_order", "order", "credit_note", "receipt", "session", "sale", "ticket"];
+    private static readonly string[] StoreModules = ["cash", "devices", "discounts", "expenses", "ingredients", "inventory", "ledger", "notifications",
+        "payroll", "periods", "recurring", "salesExtras"];
+
+    /// <summary>How many rows each kind of business data has (shown before clearing).</summary>
+    private static async Task<IResult> DataCountsAsync(long id, ControlStore control, IDb db, CancellationToken ct) =>
+        await InClientAsync(control, db, id, ct, async (_, _) =>
+        {
+            await using var conn = await db.OpenAsync(ct);
+            var q = db.Query(conn);
+            async Task<long> Count(string table) { try { return await q.Query(table).CountAsync<long>(cancellationToken: ct); } catch (Exception) { return 0; } }
+            return Results.Ok(new
+            {
+                sales = await Count("sales.sale"), sessions = await Count("sales.restaurant_session"), creditNotes = await Count("sales.credit_note"),
+                products = await Count("core.catalog_item"), categories = await Count("core.category"), movements = await Count("core.stock_movement"),
+                storeModules = await q.Query("core.tenant_store").WhereIn("slice_name", StoreModules).CountAsync<long>(cancellationToken: ct),
+                audit = await Count("audit.audit_entry"),
+                people = await Count("core.app_user"), branches = await Count("core.branch"),
+            });
+        });
+
+    /// <summary>
+    /// Clear a client's business data (sales, products and stock, the shared store modules, the audit log) so it starts
+    /// clean. People, roles, branches and the company profile stay. The client's name must be typed to confirm.
+    /// Devices start the cleared modules over on their next check instead of sending their old copies back.
+    /// </summary>
+    private static async Task<IResult> ClearDataAsync(long id, ClearBody body, ControlStore control, IDb db, ICurrentUser user, HttpContext http, CancellationToken ct)
+    {
+        if (!body.Sales && !body.Products && !body.Store && !body.Audit) return Fail(422, "nothing_chosen", "Choose what to clear.");
+        var row = (await ClientsAsync(control, id, ct)).FirstOrDefault();
+        if (row is null) return Fail(404, "not_found", "That client does not exist or is not set up yet.");
+        if (!string.Equals((body.Confirm ?? "").Trim(), row.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+            return Fail(422, "confirm_mismatch", $"Type the client's name exactly (\"{row.Name}\") to confirm.");
+        var done = new List<string>();
+        var result = await InClientAsync(control, db, id, ct, async (_, _) =>
+        {
+            await db.InTransactionAsync(async (conn, tx) =>
+            {
+                var q = db.Query(conn);
+                if (body.Sales)
+                {
+                    foreach (var t in SalesTables) await q.Query(t).DeleteAsync(tx);
+                    await q.Query("number_series").WhereIn("series_key", SalesSeries).DeleteAsync(tx);
+                    done.Add("sales, orders, returns and restaurant days (numbering restarts at 1)");
+                }
+                if (body.Products)
+                {
+                    await q.Query("core.stock_movement").DeleteAsync(tx);
+                    await q.Query("core.catalog_item").DeleteAsync(tx);
+                    await q.Query("core.category").DeleteAsync(tx);
+                    await q.Query("number_series").WhereIn("series_key", new[] { "catalog_item", "category" }).DeleteAsync(tx);
+                    done.Add("products, categories and stock history");
+                }
+                if (body.Store)
+                {
+                    /* A marker, not a delete: devices then start the module over instead of uploading their old copy. */
+                    var now = DateTime.UtcNow;
+                    foreach (var name in StoreModules)
+                    {
+                        var current = (await q.Query("core.tenant_store").Where("slice_name", name).Select("revision").GetAsync<long?>(tx)).FirstOrDefault();
+                        var values = new Dictionary<string, object?> { ["data_json"] = "{\"__cleared\":true}", ["updated_at_utc"] = now, ["updated_by"] = $"Ayn: {user.Username}" };
+                        if (current is null) { values["slice_name"] = name; values["revision"] = 1L; await q.Query("core.tenant_store").InsertAsync(values, tx); }
+                        else { values["revision"] = current.Value + 1; await q.Query("core.tenant_store").Where("slice_name", name).UpdateAsync(values, tx); }
+                    }
+                    done.Add("customers, discounts, expenses, payroll, cash, ledger, vendors and other store modules");
+                }
+                if (body.Audit)
+                {
+                    await q.Query("audit.audit_change").DeleteAsync(tx);
+                    await q.Query("audit.audit_entry").DeleteAsync(tx);
+                    done.Add("the audit log");
+                }
+                return true;
+            }, ct);
+            return Results.Ok();
+        });
+        if (result is not Microsoft.AspNetCore.Http.HttpResults.Ok) return result;
+        var what = string.Join(", ", new[] { body.Sales ? "sales" : null, body.Products ? "products" : null, body.Store ? "store modules" : null, body.Audit ? "audit log" : null }.Where(x => x is not null));
+        var audit = await ConsoleEndpoints.Record(control, id, "client.clear-data", $"Cleared data: {what}", null, "cleared", null, user, http, ct);
+        return Results.Ok(new { ok = true, cleared = done, audit });
     }
 
     /* ══════════════════════════════════════ ZATCA phase 2 per client ══ */

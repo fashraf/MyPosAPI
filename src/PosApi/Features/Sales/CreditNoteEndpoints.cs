@@ -106,11 +106,7 @@ public static class CreditNoteEndpoints
                 {
                     var s = sold[TenantSeeder.S(line, "saleLineId")!];
                     if (!long.TryParse(TenantSeeder.S(s, "itemId"), out var itemId)) continue;
-                    var item = (await q.Query("core.catalog_item").Where("item_id", itemId).Where("track_inventory", true).Select("stock_quantity").GetAsync(tx))
-                        .Cast<IDictionary<string, object?>>().FirstOrDefault();
-                    if (item is null) continue;
-                    await q.Query("core.catalog_item").Where("item_id", itemId).UpdateAsync(new Dictionary<string, object?>
-                        { ["stock_quantity"] = Convert.ToDecimal(item["stock_quantity"]) + Dec(line, "quantity"), ["updated_at_utc"] = now }, tx);
+                    await PosApi.Features.Catalog.StockLedger.MoveAsync(q, tx, itemId, Dec(line, "quantity"), "return", null, null, null, now);
                 }
 
                 foreach (var line in lines.OfType<JsonObject>())

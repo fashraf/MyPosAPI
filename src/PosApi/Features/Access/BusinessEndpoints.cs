@@ -179,8 +179,10 @@ public static class BusinessEndpoints
                 await q.Query("core.branch").InsertAsync(values, tx);
                 branchId = id;
                 /* Owners work everywhere: the new branch is theirs at once. */
-                var owners = await q.Query("core.app_user").Where("role_id", "rol_owner").Select("user_id").GetAsync<long>(tx);
-                foreach (var o in owners) await q.Query("core.user_branch").InsertAsync(new { user_id = o, branch_id = id }, tx);
+                /* …and whoever created it (DASH-MAJ-05: the creator was refused at their own new branch). */
+                var people = (await q.Query("core.app_user").Where("role_id", "rol_owner").Select("user_id").GetAsync<long>(tx)).ToHashSet();
+                if (long.TryParse(user.UserId, out var creator) && creator > 0) people.Add(creator);
+                foreach (var o in people) await q.Query("core.user_branch").InsertAsync(new { user_id = o, branch_id = id }, tx);
             }
             else
             {
