@@ -166,7 +166,7 @@ public sealed class AuditMiddleware
 
     private static string ActionFor(string path, string method, int status)
     {
-        if (path.Contains("/auth/verify") || path.Contains("/auth/login"))
+        if (path.Contains("/auth/verify") || path.Contains("/auth/login") || path.Contains("/auth/passkey"))
             return status < 400 ? AuditAction.Login : AuditAction.LoginFailed;
 
         if (path.Contains("/auth/logout")) return AuditAction.Logout;

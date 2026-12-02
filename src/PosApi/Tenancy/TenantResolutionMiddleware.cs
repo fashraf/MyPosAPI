@@ -44,7 +44,7 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next, IOptions<Te
             if (tenant is null) { await Refuse(http, 404, "unknown_client", "That business was not found. Sign in again.", "لم يتم العثور على المنشأة. سجّل الدخول مرة أخرى."); return; }
         }
         /* Sign-in and forgot password, before a client is known: find it from the email or mobile typed. */
-        else if (HttpMethods.IsPost(http.Request.Method) && (path.Equals("/api/auth/login") || path.Equals("/api/auth/forgot-password")))
+        else if (HttpMethods.IsPost(http.Request.Method) && (path.Equals("/api/auth/login") || path.Equals("/api/auth/forgot-password") || path.Equals("/api/auth/passkey")))
         {
             var identifier = await PeekIdentifierAsync(http, http.RequestAborted);
             if (identifier is not null)
