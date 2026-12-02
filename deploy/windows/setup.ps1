@@ -136,6 +136,8 @@ function Pg($sql, $db = 'postgres') {
   return $r
 }
 if (-not (Pg "SELECT 1 FROM pg_roles WHERE rolname='mypos_app'")) { Pg "CREATE ROLE mypos_app LOGIN PASSWORD '$appPw'" | Out-Null } else { Pg "ALTER ROLE mypos_app LOGIN PASSWORD '$appPw'" | Out-Null }
+# Clients get their own database and their own login (one database each): the platform login creates both.
+Pg "ALTER ROLE mypos_app CREATEDB CREATEROLE" | Out-Null
 foreach ($e in $Envs) {
   # Match the existing database whatever its letter case (pgAdmin keeps "POSMAIN", psql folds to posmain).
   $found = Pg "SELECT datname FROM pg_database WHERE lower(datname) = lower('$($e.Db)') LIMIT 1"

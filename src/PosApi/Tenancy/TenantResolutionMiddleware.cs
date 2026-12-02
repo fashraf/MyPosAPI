@@ -36,7 +36,7 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next, IOptions<Te
         }
 
         /* Sign-up creates its own new client, so it needs none to start with. */
-        if (HttpMethods.IsPost(http.Request.Method) && path.Equals("/api/auth/register"))
+        if (HttpMethods.IsPost(http.Request.Method) && path.StartsWithSegments("/api/auth/register"))
         {
             TenantContext.Current = null;
             http.Items["tenant"] = "signup";
