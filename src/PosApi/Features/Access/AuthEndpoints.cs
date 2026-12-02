@@ -172,13 +172,10 @@ public static class AuthEndpoints
             return Results.BadRequest(ApiError.Create("identifier_required", "Enter your email or mobile number.", "أدخل بريدك الإلكتروني أو رقم جوالك."));
         await using var connection = await store.OpenAsync(ct);
         var user = await store.FindByIdentifierAsync(connection, identifier, ct);
-        var challenge = await otp.IssueAsync(identifier, "reset", ct, user?.Email, user?.Phone);
-        /* No hint whether the account exists: the same answer either way (the email only goes to a real account). */
-        var answer = await ChallengeAnswer(challenge, user?.Email, ct);
-        /* Unknown address: the same fields a real one gets, so the answer cannot be used to test which emails have accounts. */
-        return Results.Ok(user is null
-            ? new ChallengeReply(answer.challengeId, answer.expiresAtUtc, answer.devMode, identifier.Contains('@') ? Mask(identifier) : null, new { status = "sent", error = (string?)null })
-            : answer);
+        if (user is null) return NoAccount();
+        if (RejectIfUnusable(user) is { } unusable) return unusable;
+        var challenge = await otp.IssueAsync(identifier, "reset", ct, user.Email, user.Phone);
+        return Results.Ok(await ChallengeAnswer(challenge, user.Email, ct));
     }
 
     /// <summary>Forgot password, step two: the emailed code plus a new password.</summary>
@@ -253,21 +250,23 @@ public static class AuthEndpoints
 
         /*----------------------------------------------- two-step: send a code */
 
-        /* Step one checks the password; only then is a code emailed. (Before, the password was not checked at all
-           in two-step mode, so the emailed code was the only factor.) One message for "no such account", "no password
-           set" and "wrong password" alike. */
+        /* First-level checks before any code is sent (Fahad's rule): the account must exist, have a password, and the
+           password must match. Only then is a code emailed, and only to the address on record. */
         if (string.IsNullOrWhiteSpace(request.Password))
             return Results.BadRequest(ApiError.Create("password_required", "Enter your password.", "أدخل كلمة المرور."));
-        /* No separate "no password yet" answer: it would tell strangers which emails have accounts. The message below says what to do. */
-        if (user is null || string.IsNullOrWhiteSpace(user.PasswordHash) || string.IsNullOrWhiteSpace(user.PasswordSalt)
-            || !hasher.Verify(request.Password, user.PasswordHash, user.PasswordSalt))
+        if (user is null)
         {
-            if (user is null || string.IsNullOrWhiteSpace(user.PasswordHash))
-                hasher.Verify(request.Password, "pbkdf2$210000$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "AAAAAAAAAAAAAAAAAAAAAA==");
-            logger.LogInformation("Failed sign-in (step one) for {Identifier}.", identifier);
-            return Results.Json(ApiError.Create("invalid_credentials",
-                "That email or password is not correct. If you never set a password, use Forgot password.",
-                "البريد الإلكتروني أو كلمة المرور غير صحيحة. إن لم تعيّن كلمة مرور من قبل، استخدم نسيت كلمة المرور."), statusCode: 401);
+            logger.LogInformation("Sign-in for an unknown account {Identifier}.", identifier);
+            return NoAccount();
+        }
+        if (string.IsNullOrWhiteSpace(user.PasswordHash) || string.IsNullOrWhiteSpace(user.PasswordSalt))
+            return Results.Json(ApiError.Create("password_not_set",
+                "This account has no password yet. Use “Forgot password” to set one; a code will be emailed to you.",
+                "لا توجد كلمة مرور لهذا الحساب بعد. استخدم «نسيت كلمة المرور» لتعيينها؛ سيصلك رمز بالبريد."), statusCode: 401);
+        if (!hasher.Verify(request.Password, user.PasswordHash, user.PasswordSalt))
+        {
+            logger.LogInformation("Wrong password (step one) for {Identifier}.", identifier);
+            return Results.Json(ApiError.Create("wrong_password", "The password is not correct.", "كلمة المرور غير صحيحة."), statusCode: 401);
         }
         if (RejectIfUnusable(user) is { } unusable) return unusable;
 
@@ -582,6 +581,10 @@ public static class AuthEndpoints
         }
         return new ChallengeReply(challenge.ChallengeId, challenge.ExpiresAtUtc, challenge.IsDevCode, Mask(email), delivery);
     }
+
+    private static IResult NoAccount() => Results.Json(ApiError.Create("account_not_found",
+        "No account uses that email or mobile number. Check it, or ask your administrator to add you.",
+        "لا يوجد حساب بهذا البريد أو رقم الجوال. تحقق منه، أو اطلب من المسؤول إضافتك."), statusCode: 404);
 
     private sealed record ChallengeReply(string challengeId, DateTime expiresAtUtc, bool devMode, string? sentTo, object? delivery);
 

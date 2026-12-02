@@ -51,10 +51,17 @@ public sealed class AuthStore(IDb db, INumberSeries numbers) : IAuthStore
 {
     public Task<DbConnection> OpenAsync(CancellationToken ct) => db.OpenAsync(ct);
 
-    public Task<AuthUser?> FindByIdentifierAsync(DbConnection c, string identifier, CancellationToken ct) =>
-        c.QuerySingleOrDefaultAsync<AuthUser>(new CommandDefinition(
-            "SELECT CAST(user_id AS VARCHAR(20)) AS user_id, username, name_ar, name_en, role_id, status, access_expires_on, password_hash, password_salt, email, phone FROM core.app_user WHERE email = @Identifier OR phone = @Identifier OR username = @Identifier",
-            new { Identifier = identifier }, cancellationToken: ct));
+    /// <summary>Email or username in any letter case, or the mobile in any format (0501234567 = +966 50 123 4567).</summary>
+    public async Task<AuthUser?> FindByIdentifierAsync(DbConnection c, string identifier, CancellationToken ct)
+    {
+        var id = identifier.Trim();
+        var mobile = id.Contains('@') ? null : PosApi.Tenancy.AccountLocator.MobileKey(id);
+        var rows = await c.QueryAsync<AuthUser>(new CommandDefinition(
+            "SELECT CAST(user_id AS VARCHAR(20)) AS user_id, username, name_ar, name_en, role_id, status, access_expires_on, password_hash, password_salt, email, phone FROM core.app_user " +
+            "WHERE LOWER(email) = @Lower OR LOWER(username) = @Lower OR phone = @Exact" + (mobile is null ? "" : " OR phone LIKE @Tail"),
+            new { Lower = id.ToLowerInvariant(), Exact = id, Tail = mobile is null ? null : "%" + mobile[^4..] }, cancellationToken: ct));
+        return rows.FirstOrDefault(u => PosApi.Tenancy.AccountLocator.Matches(id, u.Email, u.Phone, u.Username));
+    }
 
     public Task<AuthUser?> FindByIdAsync(DbConnection c, string userId, CancellationToken ct) =>
         c.QuerySingleOrDefaultAsync<AuthUser>(new CommandDefinition(
