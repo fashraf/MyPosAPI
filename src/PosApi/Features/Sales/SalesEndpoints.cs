@@ -91,7 +91,10 @@ public static class SalesEndpoints
                 var invoiceNumber = invoiceNo.ToString(CultureInfo.InvariantCulture);
                 /* ZATCA: signed by the branch's device when it is connected (phase 2), otherwise the phase 1 QR — and only
                    when the business charges VAT (WEB-06: a till that sends its tax snapshot without a stamp is not registered). */
-                var stampIt = sale["zatca"] is JsonObject || sale["tax"] is null;
+                /* A branch connected to ZATCA is VAT-registered: it signs every sale that charges VAT, whatever the till's toggle. */
+                var taxOn = sale["tax"] is not JsonObject taxSnap || taxSnap["enabled"] is not JsonValue en || !en.TryGetValue<bool>(out var enabled) || enabled;
+                var stampIt = sale["zatca"] is JsonObject || sale["tax"] is null
+                    || (taxOn && await q.Query("core.zatca_unit").Where("branch_id", branchKey).Where("step", "live").ExistsAsync(tx));
                 ZatcaStamp? stamp = stampIt
                     ? await zatca.StampAsync(q, tx, branchKey, "invoice", invoiceNo, invoiceNo, sale, null, null, now, total, tax, ct)
                     : null;
