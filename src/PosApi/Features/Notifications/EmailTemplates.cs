@@ -82,6 +82,67 @@ public static class EmailTemplates
                            "الفروع وتطبيق الجوال", "كل الفروع في مكان واحد، نقطة بيع على جوالات أندرويد، وتعمل دون اتصال."),
     ];
 
+    /// <summary>The kinds of business Nazad runs end to end. Shown in the activation email; the one matching the sign-up leads.</summary>
+    private static readonly (string Id, string[] Types, string Icon, string En, string EnShort, string Ar, string ArShort, string[] EnPoints, string[] ArPoints)[] Industries =
+    [
+        ("food", ["restaurant", "cafe", "bakery"], "🍽️", "Restaurants & cafés", "Tables, kitchen, delivery", "المطاعم والمقاهي", "طاولات، مطبخ، توصيل",
+            ["Dine-in tables, takeaway and delivery in one till", "Kitchen screens with timers, then collection and drivers", "Recipes take ingredients out of stock as you sell"],
+            ["الصالة والسفري والتوصيل في نقطة بيع واحدة", "شاشات مطبخ بمؤقتات ثم الاستلام والسائقون", "الوصفات تخصم المكونات من المخزون مع كل بيع"]),
+        ("retail", ["retail", "grocery", "wholesale"], "🛍️", "Retail & grocery", "Barcodes, stock, suppliers", "التجزئة والبقالة", "باركود، مخزون، موردون",
+            ["Scan barcodes and sell in seconds", "Stock per branch with receiving, counts and low-stock alerts", "Vendors, purchase bills and what you owe them"],
+            ["امسح الباركود وبِع في ثوانٍ", "مخزون لكل فرع مع الاستلام والجرد وتنبيهات النقص", "الموردون وفواتير الشراء والمستحقات"]),
+        ("beauty", ["barber", "salon"], "💈", "Barbers & salons", "Services, staff, quick checkout", "الحلاقة والصالونات", "خدمات، موظفون، دفع سريع",
+            ["Your services and prices on one tap-to-sell screen", "Each sale linked to the staff member who served", "Customer profiles and offers that bring them back"],
+            ["خدماتك وأسعارها في شاشة بيع بلمسة", "كل عملية مرتبطة بالموظف الذي قدّم الخدمة", "ملفات العملاء وعروض تعيدهم إليك"]),
+        ("laundry", ["laundry"], "🧺", "Laundry & dry cleaning", "Tickets, ready, pickup", "المغاسل والتنظيف الجاف", "تذاكر، جاهزية، استلام",
+            ["A numbered ticket for every customer order", "Track each order from received to ready to collected", "Pay now or on pickup, with customer credit"],
+            ["تذكرة مرقّمة لكل طلب عميل", "تتبّع الطلب من الاستلام إلى الجاهزية ثم التسليم", "الدفع الآن أو عند الاستلام مع رصيد العميل"]),
+        ("services", ["repair", "professional", "education"], "🛠️", "Repair & services", "Jobs, parts, invoices", "الصيانة والخدمات", "أعمال، قطع، فواتير",
+            ["Sell services and parts on the same invoice", "Customer history for every job", "ZATCA invoices and credit notes handled for you"],
+            ["بِع الخدمات والقطع في الفاتورة نفسها", "سجل العميل لكل عمل", "فواتير زاتكا والإشعارات الدائنة تلقائيًا"]),
+        ("more", [], "✨", "And more", "Any shop, end to end", "والمزيد", "أي نشاط، من البداية للنهاية",
+            ["Sell, stock, team and finance in one system", "Every branch and device in one place", "Arabic and English, online or offline"],
+            ["البيع والمخزون والفريق والمالية في نظام واحد", "كل الفروع والأجهزة في مكان واحد", "بالعربية والإنجليزية، متصلًا أو دون اتصال"]),
+    ];
+
+    private static string IndustrySection(string? businessType)
+    {
+        var type = (businessType ?? "").Trim().ToLowerInvariant();
+        var mine = Industries.FirstOrDefault(i => i.Types.Contains(type));
+        if (mine.Id is null) mine = Industries[^1];
+        var sb = new StringBuilder();
+        /* Made for you: the industry the owner picked, both languages side by side. */
+        sb.Append("<tr><td class=\"pad\" style=\"padding:14px 28px 4px\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border:1px solid #c7d2fe;background:#eef2ff;border-radius:12px\"><tr>")
+          .Append("<td class=\"fcol\" width=\"50%\" valign=\"top\" dir=\"ltr\" style=\"padding:14px 16px\"><div style=\"font-size:20px\">").Append(mine.Icon).Append("</div>")
+          .Append("<div style=\"font-size:15px;font-weight:700;color:#1e3a8a;margin:4px 0 6px\">Made for ").Append(E(mine.Id == "more" ? "your business" : mine.En.ToLowerInvariant())).Append("</div>");
+        foreach (var p in mine.EnPoints) sb.Append("<div style=\"font-size:12px;line-height:1.7;color:").Append(Ink).Append("\">✓ ").Append(E(p)).Append("</div>");
+        sb.Append("</td><td class=\"fcol\" width=\"50%\" valign=\"top\" dir=\"rtl\" style=\"padding:14px 16px;text-align:right\"><div style=\"font-size:20px\">&nbsp;</div>")
+          .Append("<div style=\"font-size:15px;font-weight:700;color:#1e3a8a;margin:4px 0 6px\">").Append(E(mine.Id == "more" ? "مصمَّم لمنشأتك" : "صُمِّم لقطاع " + mine.Ar)).Append("</div>");
+        foreach (var p in mine.ArPoints) sb.Append("<div style=\"font-size:12px;line-height:1.9;color:").Append(Ink).Append("\">✓ ").Append(E(p)).Append("</div>");
+        sb.Append("</td></tr></table></td></tr>");
+        /* Not only restaurants: every kind of business, three to a row. */
+        sb.Append("<tr><td class=\"pad\" style=\"padding:14px 22px 0\"><div style=\"font-size:12px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:").Append(Quiet)
+          .Append(";padding:0 6px 6px\">One system for every business · نظام واحد لكل الأنشطة</div><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">");
+        for (var i = 0; i < Industries.Length; i += 3)
+        {
+            sb.Append("<tr>");
+            for (var j = i; j < i + 3 && j < Industries.Length; j++)
+            {
+                var x = Industries[j];
+                var on = x.Id == mine.Id;
+                sb.Append("<td class=\"fcol\" width=\"33%\" valign=\"top\" style=\"padding:5px\"><div style=\"border:1px solid ").Append(on ? "#1e3a8a" : Line)
+                  .Append(";border-radius:10px;padding:10px;text-align:center;background:").Append(on ? "#eef2ff" : "#ffffff").Append("\"><div style=\"font-size:20px\">").Append(x.Icon).Append("</div>")
+                  .Append("<div dir=\"ltr\" style=\"font-size:12px;font-weight:700;color:").Append(Ink).Append("\">").Append(E(x.En)).Append("</div>")
+                  .Append("<div dir=\"ltr\" style=\"font-size:11px;color:").Append(Quiet).Append("\">").Append(E(x.EnShort)).Append("</div>")
+                  .Append("<div dir=\"rtl\" style=\"font-size:12px;font-weight:700;color:").Append(Ink).Append(";margin-top:4px\">").Append(E(x.Ar)).Append("</div>")
+                  .Append("<div dir=\"rtl\" style=\"font-size:11px;color:").Append(Quiet).Append("\">").Append(E(x.ArShort)).Append("</div></div></td>");
+            }
+            sb.Append("</tr>");
+        }
+        sb.Append("</table></td></tr>");
+        return sb.ToString();
+    }
+
     private static string FeatureCell((string Icon, string Tint, string En, string EnLine, string Ar, string ArLine) f) =>
         "<td class=\"fcol\" width=\"50%\" valign=\"top\" style=\"padding:6px\">"
         + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border:1px solid " + Line + ";border-radius:10px;background:#ffffff\"><tr><td style=\"padding:14px\">"
@@ -96,7 +157,7 @@ public static class EmailTemplates
     /// The sign-up email: the activation code first (someone is waiting on the code screen), then what activates with it,
     /// as a two-column grid of feature cards, each in English and Arabic. Stacks to one column on phones.
     /// </summary>
-    public static (string Subject, string Html) SignUp(string business, string ownerName, string code, int minutes, DateTime expiresAtUtc, int trialDays)
+    public static (string Subject, string Html) SignUp(string business, string ownerName, string code, int minutes, DateTime expiresAtUtc, int trialDays, string? businessType = null)
     {
         var until = expiresAtUtc.AddHours(3).ToString("HH:mm", CultureInfo.InvariantCulture);
         var grid = new StringBuilder();
@@ -130,6 +191,8 @@ public static class EmailTemplates
             + "<tr><td class=\"pad\" style=\"padding:10px 28px\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px\"><tr>"
             + "<td dir=\"ltr\" style=\"padding:12px 14px;font-size:13px;color:#065f46\"><b>🎁 " + trialDays + "-day free trial</b> of every feature. No card needed.</td>"
             + "<td dir=\"rtl\" style=\"padding:12px 14px;font-size:13px;color:#065f46;text-align:right\"><b>تجربة مجانية " + trialDays + " يومًا</b> لكل المزايا، دون بطاقة.</td></tr></table></td></tr>"
+            /* Made for this kind of business, and every other kind. */
+            + IndustrySection(businessType)
             /* Features. */
             + "<tr><td class=\"pad\" style=\"padding:16px 22px 4px\"><div style=\"font-size:12px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:" + Quiet + ";padding:0 6px 6px\">What activates · ما الذي يُفعَّل</div>"
             + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">" + grid + "</table></td></tr>"
