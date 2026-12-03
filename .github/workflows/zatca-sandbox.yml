@@ -1,0 +1,19 @@
+name: ZATCA sandbox
+# The whole ZATCA journey against ZATCA's real developer portal (no secrets needed: the portal's public test OTP):
+# key + CSR → compliance certificate → the six compliance checks → production certificate → report and clear invoices.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["src/PosApi/Features/Zatca/**", ".github/workflows/zatca-sandbox.yml"]
+  schedule:
+    - cron: "17 3 * * 1"   # Mondays, to notice ZATCA-side changes
+jobs:
+  sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+      - run: dotnet publish src/PosApi/PosApi.csproj -c Release -o out
+      - name: Onboard, check, report and clear against ZATCA's developer portal
+        run: cd out && dotnet PosApi.dll --zatca-sandbox-check sandbox 123345

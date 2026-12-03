@@ -41,15 +41,31 @@ public static class AynEndpoints
         g.MapGet("/clients/{id:long}/data-counts", DataCountsAsync);
         g.MapPost("/clients/{id:long}/clear-data", ClearDataAsync);
         g.MapGet("/zatca/clients", ZatcaFleetAsync);
-        g.MapGet("/clients/{id:long}/zatca", (long id, ControlStore c, IDb db, CancellationToken ct) => InClientAsync(c, db, id, ct, (_, _) => ZatcaSetupEndpoints.GetSetupAsync(db, ct)));
-        g.MapPut("/clients/{id:long}/zatca", (long id, ZatcaSetupEndpoints.SaveBody body, ControlStore c, IDb db, ICurrentUser u, CancellationToken ct) =>
-            InClientAsync(c, db, id, ct, (_, _) => ZatcaSetupEndpoints.SaveSetupAsync(body, db, u, ct)));
-        g.MapPost("/clients/{id:long}/zatca/csr", (long id, ControlStore c, IDb db, IConfiguration cfg, CancellationToken ct) =>
-            InClientAsync(c, db, id, ct, (_, _) => ZatcaSetupEndpoints.CsrAsync(db, cfg, ct)));
-        g.MapPost("/clients/{id:long}/zatca/onboard", (long id, ZatcaSetupEndpoints.OtpBody body, ControlStore c, IDb db, IConfiguration cfg, CancellationToken ct) =>
-            InClientAsync(c, db, id, ct, (_, _) => ZatcaSetupEndpoints.OnboardAsync(body, db, cfg, ct)));
-        g.MapPost("/clients/{id:long}/zatca/production", (long id, ControlStore c, IDb db, IConfiguration cfg, CancellationToken ct) =>
-            InClientAsync(c, db, id, ct, (_, _) => ZatcaSetupEndpoints.ProductionAsync(db, cfg, ct)));
+        /* ZATCA for a client, from Ayn: the same handlers the business uses, run inside that client's database. */
+        g.MapGet("/clients/{id:long}/zatca", (long id, ControlStore c, IDb db, ZatcaService z, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.OverviewAsync(db, z, ct)));
+        g.MapPut("/clients/{id:long}/zatca/profile", (long id, ZatcaEndpoints.ProfileBody b, ControlStore c, IDb db, ZatcaService z, ICurrentUser u, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.SaveProfileAsync(b, db, z, $"Ayn: {u.Username}", ct)));
+        g.MapPut("/clients/{id:long}/zatca/units/{branchId:long}", (long id, long branchId, ZatcaEndpoints.UnitBody b, ControlStore c, IDb db, ZatcaService z, ICurrentUser u, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.SaveUnitAsync(branchId, b, db, z, $"Ayn: {u.Username}", ct)));
+        g.MapPost("/clients/{id:long}/zatca/units/{branchId:long}/connect", (long id, long branchId, ZatcaEndpoints.ConnectBody b, ControlStore c, IDb db, ZatcaService z, ICurrentUser u, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.ConnectAsync(branchId, b, db, z, $"Ayn: {u.Username}", ct)));
+        g.MapPost("/clients/{id:long}/zatca/units/{branchId:long}/test", (long id, long branchId, ControlStore c, IDb db, ZatcaService z, ICurrentUser u, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.TestAsync(branchId, db, z, $"Ayn: {u.Username}", ct)));
+        g.MapPost("/clients/{id:long}/zatca/units/{branchId:long}/reset", (long id, long branchId, ControlStore c, IDb db, ZatcaService z, ICurrentUser u, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.ResetAsync(branchId, db, z, $"Ayn: {u.Username}", ct)));
+        g.MapGet("/clients/{id:long}/zatca/documents", (long id, ControlStore c, IDb db, long? branchId, string? status, string? search, DateOnly? from, DateOnly? to, int? page, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.DocumentsAsync(db, branchId, status, search, from, to, page, ct)));
+        g.MapGet("/clients/{id:long}/zatca/documents/{docId:long}", (long id, long docId, ControlStore c, IDb db, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.DocumentAsync(docId, db, ct)));
+        g.MapPost("/clients/{id:long}/zatca/documents/{docId:long}/send", (long id, long docId, ControlStore c, IDb db, ZatcaService z, ICurrentUser u, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.SendAsync(docId, db, z, $"Ayn: {u.Username}", ct)));
+        g.MapPost("/clients/{id:long}/zatca/documents/send-all", (long id, ZatcaEndpoints.SendAllBody b, ControlStore c, IDb db, ZatcaService z, ICurrentUser u, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.SendAllAsync(b, db, z, $"Ayn: {u.Username}", ct)));
+        g.MapGet("/clients/{id:long}/zatca/logs", (long id, ControlStore c, IDb db, long? branchId, long? docId, string? outcome, string? action, string? search, int? page, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.LogsAsync(db, branchId, docId, outcome, action, search, page, ct)));
+        g.MapGet("/clients/{id:long}/zatca/logs/{logId:long}", (long id, long logId, ControlStore c, IDb db, CancellationToken ct) =>
+            InClientAsync(c, db, id, ct, (_, _) => ZatcaEndpoints.LogAsync(logId, db, ct)));
         g.MapGet("/clients/{id:long}/zatca/invoices", ZatcaInvoicesAsync);
         g.MapGet("/revenue", RevenueAsync);
         g.MapGet("/revenue/payments", PaymentsAsync);
@@ -637,41 +653,44 @@ public static class AynEndpoints
 
     private static async Task<IResult> ZatcaFleetAsync(ControlStore control, IDb db, CancellationToken ct)
     {
-        var today = DateTime.UtcNow.Date;
-        var (ok, failed) = await EachAsync(db, await ClientsAsync(control, null, ct), async (cl, conn) => new
+        /* Every client's ZATCA state in one list: which branches are live, what is waiting, rejected or stuck. */
+        var (ok, failed) = await EachAsync(db, await ClientsAsync(control, null, ct), async (cl, conn) =>
         {
-            setup = (await Rows(db, conn, f => f.Query("core.zatca_setup").Select("environment", "status", "details_json", "last_error", "updated_at_utc", "updated_by",
-                "compliance_json_enc", "production_json_enc"), ct)).FirstOrDefault(),
-            counts = (await Rows(db, conn, f => f.Query("sales.sale").Where("sold_at_utc", ">=", today.AddDays(-30))
-                .SelectRaw("COUNT(*) AS total, COUNT(NULLIF(zatca_qr, '')) AS with_qr, COUNT(NULLIF(zatca_hash, '')) AS signed, MAX(zatca_icv) AS last_icv, MAX(sold_at_utc) AS last_at"), ct)).First(),
-            chain = await Rows(db, conn, f => f.Query("sales.zatca_chain"), ct),
+            var summary = await ZatcaEndpoints.SummaryAsync(db, conn, ct);
+            var profile = (await Rows(db, conn, f => f.Query("core.zatca_profile").Select("details_json", "opted_out", "updated_at_utc"), ct)).FirstOrDefault();
+            var units = await Rows(db, conn, f => f.Query("core.zatca_unit").Select("branch_id", "environment", "step", "failed_step", "last_error_en", "cert_expires_at_utc", "icv", "updated_at_utc"), ct);
+            var lastError = (await Rows(db, conn, f => f.Query("core.zatca_log").Where("outcome", "error").OrderByDesc("log_id").Limit(1).Select("at_utc", "message_en", "doc_ref"), ct)).FirstOrDefault();
+            return new { summary, profile, units, lastError };
         }, ct);
         var items = ok.Select(x =>
         {
-            var s = x.Value.setup;
-            var details = s?["details_json"] is string j ? JsonNode.Parse(j) : null;
-            var status = (s?["status"] as string) ?? "not_started";
-            var total = L(x.Value.counts["total"]); var withQr = L(x.Value.counts["with_qr"]);
+            var json = JsonSerializer.SerializeToNode(x.Value.summary)!;
+            var details = x.Value.profile?["details_json"] is string j ? JsonNode.Parse(j) : null;
+            var units = x.Value.units;
+            var state = json["state"]!.ToString();
             return new
             {
-                clientId = Id(x.Client.Id), client = x.Client.Name, environment = s?["environment"] as string, status,
-                step = status switch { "not_started" => 0, "draft" => 2, "csr_ready" => 3, "compliance" => 4, "live" => 5, _ => 1 },
-                vatNumber = details?["vatNumber"]?.ToString(), sellerName = details?["sellerNameEn"]?.ToString() ?? details?["sellerNameAr"]?.ToString(),
-                device = details?["deviceName"]?.ToString(), hasCompliance = s?["compliance_json_enc"] is string, hasProduction = s?["production_json_enc"] is string,
-                lastError = s?["last_error"] as string, updatedAt = s is null ? null : Dt(s["updated_at_utc"]), updatedBy = s?["updated_by"] as string,
-                invoices30d = total, withQr30d = withQr, signed30d = L(x.Value.counts["signed"]), missingQr30d = total - withQr,
-                lastIcv = x.Value.counts["last_icv"] is null ? (long?)null : L(x.Value.counts["last_icv"]), lastInvoiceAt = Dt(x.Value.counts["last_at"]),
-                chains = x.Value.chain.Select(c => new { device = c["egs_unit_id"] as string, icv = L(c["icv"]), lastHash = c["last_hash"] as string, at = Dt(c["updated_at_utc"]) }),
+                clientId = Id(x.Client.Id), client = x.Client.Name, state,
+                order = state switch { "attention" => 0, "in_progress" => 1, "not_started" => 2, "live" => 3, _ => 4 },
+                vatNumber = details?["vatNumber"]?.ToString(), sellerName = details?["sellerNameAr"]?.ToString() is { Length: > 0 } ar ? ar : details?["sellerNameEn"]?.ToString(),
+                summary = json,
+                branches = units.Select(u => new
+                {
+                    branchId = Id(L(u["branch_id"])), environment = u["environment"] as string, step = u["step"] as string, failedStep = u["failed_step"] as string,
+                    lastError = u["last_error_en"] as string, certExpiresAt = Dt(u["cert_expires_at_utc"]), icv = L(u["icv"]), updatedAt = Dt(u["updated_at_utc"]),
+                }),
+                lastError = x.Value.lastError is null ? null : new { at = Dt(x.Value.lastError["at_utc"]), message = x.Value.lastError["message_en"] as string, docRef = x.Value.lastError["doc_ref"] as string },
             };
-        }).OrderBy(x => x.step).ThenBy(x => x.client).ToList();
+        }).OrderBy(x => x.order).ThenBy(x => x.client).ToList();
+        int N(string state) => items.Count(i => i.state == state);
+        long S(string key) => items.Sum(i => i.summary[key]?.GetValue<long>() ?? 0);
         return Results.Ok(new
         {
             items,
             totals = new
             {
-                clients = items.Count, live = items.Count(i => i.status == "live"), inProgress = items.Count(i => i.step is > 0 and < 5),
-                notStarted = items.Count(i => i.step == 0), withErrors = items.Count(i => i.lastError is not null),
-                invoices30d = items.Sum(i => i.invoices30d), missingQr30d = items.Sum(i => i.missingQr30d),
+                clients = items.Count, live = N("live"), attention = N("attention"), inProgress = N("in_progress"), notStarted = N("not_started"), optedOut = N("opted_out"),
+                pending = S("pending"), rejected = S("rejected"), blocked = S("blocked"), unsigned = S("unsigned"),
             },
             unreachable = failed,
         });
