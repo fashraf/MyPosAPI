@@ -625,7 +625,36 @@ public static class ConsoleEndpoints
         var audit = await Record(control, id, "client.create", "Created client", null, "created", null, user, http, ct);
         var fresh = await Find(control, id, ct);
         var f = await metrics.ForAsync(control.ToTenant(fresh!), fresh: true, ct);
+        /* 4. The welcome email to the owner: what is switched on, the trial, and a button in. Never blocks creation. */
+        if (S("adminEmail") is { Length: > 3 } ownerEmail)
+            await SendWelcomeAsync(http, fresh!, ownerEmail, S("adminName") is { Length: > 0 } on && !on.Contains('@') ? on : name, name, S("businessType"), ct);
         return Results.Ok(new { ok = true, audit, client = Row(fresh!, f, SchemaMigrator.LatestClientVersion(), control) });
+    }
+
+    private static async Task SendWelcomeAsync(HttpContext http, IDictionary<string, object?> tenantRow, string email, string ownerName, string business, string? businessType, CancellationToken ct)
+    {
+        var logger = http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Welcome");
+        try
+        {
+            var notifier = http.RequestServices.GetRequiredService<PosApi.Features.Notifications.Notifier>();
+            var config = http.RequestServices.GetRequiredService<IConfiguration>();
+            var openUrl = config["App:PublicUrl"] is { Length: > 0 } u ? u : "https://pos.wateeq.com";
+            var days = tenantRow.TryGetValue("trial_days", out var d) && d is not null ? Convert.ToInt32(d, CultureInfo.InvariantCulture) : 15;
+            DateTime? ends = tenantRow.TryGetValue("subscription_ends", out var e) && e is DateTime dt ? DateTime.SpecifyKind(dt, DateTimeKind.Utc) : null;
+            var (subject, html) = PosApi.Features.Notifications.EmailTemplates.Welcome(business, ownerName, email, openUrl, days, ends, businessType);
+            var previous = TenantContext.Current;
+            TenantContext.Current = null; /* the platform's default email account sends it */
+            try
+            {
+                var sent = await notifier.EmailAsync("welcome", email, subject, html, tenantRow["slug"] as string, ct);
+                logger.LogInformation("Welcome email to {Email}: {Status}.", email, sent.Status);
+            }
+            finally { TenantContext.Current = previous; }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Welcome email to {Email} failed.", email);
+        }
     }
 
     private static async Task<IResult> RenewAsync(long id, RenewBody body, ControlStore control, ClientMetrics metrics, ICurrentUser user, HttpContext http, CancellationToken ct)

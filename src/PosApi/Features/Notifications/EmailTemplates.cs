@@ -207,6 +207,60 @@ public static class EmailTemplates
         return ($"{code} is your activation code · {business}", html);
     }
 
+    /// <summary>The welcome email once a business is activated: same design as the sign-up email, with a button in instead of a code.</summary>
+    public static (string Subject, string Html) Welcome(string business, string ownerName, string signInAs, string openUrl, int trialDays, DateTime? trialEndsUtc, string? businessType = null)
+    {
+        var ends = trialEndsUtc?.AddHours(3).ToString("d MMM yyyy", CultureInfo.InvariantCulture);
+        var endsAr = trialEndsUtc?.AddHours(3).ToString("yyyy/MM/dd", CultureInfo.InvariantCulture);
+        var grid = new StringBuilder();
+        for (var i = 0; i < Features.Length; i += 2)
+            grid.Append("<tr>").Append(FeatureCell(Features[i])).Append(i + 1 < Features.Length ? FeatureCell(Features[i + 1]) : "<td class=\"fcol\" width=\"50%\"></td>").Append("</tr>");
+
+        var html =
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            + "<style>@media only screen and (max-width:520px){.fcol{display:block!important;width:100%!important;box-sizing:border-box}.pad{padding-left:16px!important;padding-right:16px!important}}</style></head>"
+            + "<body style=\"margin:0;padding:0;background:#eef2f7;font-family:Segoe UI,Tahoma,Arial,sans-serif;color:" + Ink + "\">"
+            + "<div style=\"display:none;max-height:0;overflow:hidden;opacity:0\">" + E($"{business} is ready · {trialDays}-day free trial of every feature") + "</div>"
+            + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#eef2f7;padding:24px 10px\"><tr><td align=\"center\">"
+            + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:620px;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid " + Line + "\">"
+            /* Header: the platform, since the business is brand new. */
+            + "<tr><td class=\"pad\" style=\"background:linear-gradient(135deg,#0f2030,#1e3a8a);background-color:#0f2030;padding:26px 28px;color:#ffffff\">"
+            + "<div style=\"font-size:22px;font-weight:800;letter-spacing:.5px\">Nazad <span style=\"font-weight:400;opacity:.75\">· نزاد</span></div>"
+            + "<div style=\"font-size:13px;opacity:.8;margin-top:4px\">More than a POS — your whole business, one place · أكثر من نقطة بيع</div></td></tr>"
+            /* Ready: one button in. */
+            + "<tr><td class=\"pad\" style=\"padding:26px 28px 8px;text-align:center\">"
+            + "<div style=\"width:56px;height:56px;line-height:56px;margin:0 auto;border-radius:50%;background:#dcfce7;color:#15803d;font-size:28px;font-weight:700\">✓</div>"
+            + "<div style=\"font-size:20px;font-weight:800;margin-top:10px\">" + E(business) + " is ready</div>"
+            + "<div dir=\"rtl\" style=\"font-size:16px;font-weight:700;margin-top:2px\">منشأتك جاهزة</div>"
+            + "<a href=\"" + E(openUrl) + "\" style=\"display:inline-block;margin:16px 0 8px;background:#1e3a8a;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;padding:12px 26px;border-radius:10px\">Open Nazad · افتح نزاد</a>"
+            + "<div style=\"font-size:12px;color:" + Quiet + "\">Sign in with · سجّل الدخول بـ <b dir=\"ltr\">" + E(signInAs) + "</b></div></td></tr>"
+            /* Welcome, both languages side by side. */
+            + "<tr><td class=\"pad\" style=\"padding:18px 22px 4px\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr>"
+            + "<td class=\"fcol\" width=\"50%\" valign=\"top\" dir=\"ltr\" style=\"padding:6px\"><div style=\"font-size:18px;font-weight:700\">Welcome, " + E(ownerName) + "</div>"
+            + "<div style=\"font-size:13px;line-height:1.7;color:" + Ink + ";margin-top:4px\"><b>" + E(business) + "</b> is active with its own private space. Every feature below is switched on, and the welcome tour starts the first time you sign in.</div></td>"
+            + "<td class=\"fcol\" width=\"50%\" valign=\"top\" dir=\"rtl\" style=\"padding:6px;text-align:right\"><div style=\"font-size:18px;font-weight:700\">أهلًا " + E(ownerName) + "</div>"
+            + "<div style=\"font-size:13px;line-height:1.9;color:" + Ink + ";margin-top:4px\">تم تفعيل <b>" + E(business) + "</b> بمساحة خاصة بها. جميع المزايا أدناه مفعّلة، وتبدأ جولة الترحيب عند أول دخول.</div></td>"
+            + "</tr></table></td></tr>"
+            /* Trial banner. */
+            + "<tr><td class=\"pad\" style=\"padding:10px 28px\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px\"><tr>"
+            + "<td dir=\"ltr\" style=\"padding:12px 14px;font-size:13px;color:#065f46\"><b>🎁 " + trialDays + "-day free trial</b> of every feature" + (ends is null ? "" : " until " + ends) + ". No card needed.</td>"
+            + "<td dir=\"rtl\" style=\"padding:12px 14px;font-size:13px;color:#065f46;text-align:right\"><b>تجربة مجانية " + trialDays + " يومًا</b> لكل المزايا" + (endsAr is null ? "" : " حتى " + endsAr) + "، دون بطاقة.</td></tr></table></td></tr>"
+            /* Made for this kind of business, and every other kind. */
+            + IndustrySection(businessType)
+            /* Features. */
+            + "<tr><td class=\"pad\" style=\"padding:16px 22px 4px\"><div style=\"font-size:12px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:" + Quiet + ";padding:0 6px 6px\">What is switched on · المزايا المفعّلة</div>"
+            + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\">" + grid + "</table></td></tr>"
+            /* Next. */
+            + "<tr><td class=\"pad\" style=\"padding:14px 28px 24px\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:" + Soft + ";border-radius:10px\"><tr>"
+            + "<td class=\"fcol\" width=\"50%\" dir=\"ltr\" style=\"padding:12px 14px;font-size:12px;line-height:1.7;color:" + Quiet + "\">After you sign in, tap the <b style=\"color:#1e3a8a\">?</b> Help button at the top right for a short tour of each screen.</td>"
+            + "<td class=\"fcol\" width=\"50%\" dir=\"rtl\" style=\"padding:12px 14px;font-size:12px;line-height:1.9;color:" + Quiet + ";text-align:right\">بعد الدخول، اضغط زر المساعدة <b style=\"color:#1e3a8a\">؟</b> أعلى الشاشة لجولة قصيرة في كل شاشة.</td>"
+            + "</tr></table>"
+            + "<div style=\"font-size:11px;color:#9ca3af;text-align:center;margin-top:14px\">You receive this because this business was created on Nazad. · وصلتك هذه الرسالة لأن هذه المنشأة أُنشئت على نزاد.</div></td></tr>"
+            + "<tr><td style=\"background:" + Soft + ";padding:14px 24px;font-size:12px;color:" + Quiet + ";text-align:center\"><a href=\"https://nazadapp.com\" style=\"color:" + Quiet + ";text-decoration:none\">Powered by <b>Nazad</b> · مقدم من نزاد</a></td></tr>"
+            + "</table></td></tr></table></body></html>";
+        return ($"Welcome to Nazad · {business} is ready", html);
+    }
+
     public static (string Subject, string Html) Test(string business, string account) =>
         ($"Test email · {business}", Frame(business, "البريد يعمل", "Email is working",
             "هذه رسالة تجريبية من نقطة البيع.", $"This is a test message. Sent through: {E(account)}."));
