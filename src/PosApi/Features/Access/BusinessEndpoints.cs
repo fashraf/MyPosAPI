@@ -65,17 +65,15 @@ public static class BusinessEndpoints
         app.MapGet("/api/business/menu", async (PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
         {
             var tenant = PosApi.Tenancy.TenantContext.Current;
-            if (tenant is null) return Results.Ok(new { businessType = (string?)null, overrides = new JsonObject() });
+            if (tenant is null) return Results.Ok(new { businessType = (string?)null, typeMenu = (JsonNode?)null });
             await using var c = await control.OpenAsync(ct);
-            var r = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id)
-                .Select("business_type", "menu_json").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
-            JsonObject overrides;
-            try { overrides = JsonNode.Parse(r?["menu_json"] as string ?? "{}") as JsonObject ?? new JsonObject(); }
-            catch (System.Text.Json.JsonException) { overrides = new JsonObject(); }
-            return Results.Ok(new { businessType = (r?["business_type"] as string)?.Trim().ToLowerInvariant(), overrides });
+            var type = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id).Select("business_type").FirstOrDefaultAsync<string?>(cancellationToken: ct))?.Trim().ToLowerInvariant();
+            var json = type is null ? null : await control.Query(c).Query("control.type_menu").Where("business_type", type).Select("menu_json").FirstOrDefaultAsync<string?>(cancellationToken: ct);
+            /* typeMenu null = not set in Ayn yet: POSMAIN uses its built-in recommendation for the type. */
+            return Results.Ok(new { businessType = type, typeMenu = json is null ? null : JsonNode.Parse(json) });
         }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
 
-        /* Changing the menu is done in Ayn (POST /api/sa/clients/{id}/menu): the platform decides it per client. */
+        /* The menu per business type is set in Ayn → Type menu (POST /api/sa/type-menu). */
 
         /* The client's plan, for the trial banner and the Help center: read from the control database, this client's row only. */
         app.MapGet("/api/business/plan", async (PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
