@@ -21,7 +21,7 @@ public static class ZatcaSandboxCheck
         public Task<T> InTransactionAsync<T>(Func<DbConnection, DbTransaction, Task<T>> work, CancellationToken ct) => throw new InvalidOperationException("No database in the sandbox check.");
     }
 
-    public static async Task<int> RunAsync(IConfiguration config, string environment = "sandbox", string otp = "123345")
+    public static async Task<int> RunAsync(IConfiguration config, string environment = "sandbox", string otp = "123345", CancellationToken ct = default)
     {
         using var factory = LoggerFactory.Create(b => b.AddSimpleConsole().SetMinimumLevel(LogLevel.Error));
         var client = new ZatcaClient(new NoDb(), config, factory.CreateLogger<ZatcaClient>());
@@ -44,7 +44,7 @@ public static class ZatcaSandboxCheck
             DeviceSerial = $"1-Nazad|2-POS|3-{Guid.NewGuid()}", InvoiceTypes = "1100",
         };
         var (key, csr) = ZatcaOnboarding.CreateCsr(profile, environment);
-        var csid = await client.ComplianceCsidAsync(environment, csr, otp, log, CancellationToken.None);
+        var csid = await client.ComplianceCsidAsync(environment, csr, otp, log, ct);
         Step("Compliance certificate (CSID)", csid);
         if (!csid.Ok) return 1;
         var token = csid.Body!["binarySecurityToken"]!.ToString();
@@ -60,9 +60,9 @@ public static class ZatcaSandboxCheck
         long icv = 1; var pih = ZatcaSigner.GenesisPih;
         var docs = ZatcaSamples.ComplianceSet(seller, "1100", ZatcaService.Riyadh(DateTime.UtcNow.AddMinutes(-2)), ref icv, ref pih, cert, key, out var signed);
         for (var i = 0; i < docs.Count; i++)
-            Step($"Compliance check · {docs[i].Name}", await client.ComplianceCheckAsync(environment, (token, secret), signed[i], docs[i].Doc.Uuid, log with { Action = "check" }, CancellationToken.None));
+            Step($"Compliance check · {docs[i].Name}", await client.ComplianceCheckAsync(environment, (token, secret), signed[i], docs[i].Doc.Uuid, log with { Action = "check" }, ct));
 
-        var prod = await client.ProductionCsidAsync(environment, (token, secret), csid.Body["requestID"]!.ToString(), log with { Action = "production" }, CancellationToken.None);
+        var prod = await client.ProductionCsidAsync(environment, (token, secret), csid.Body["requestID"]!.ToString(), log with { Action = "production" }, ct);
         Step("Production certificate", prod);
         if (!prod.Ok) return 1;
         var pToken = prod.Body!["binarySecurityToken"]!.ToString();
@@ -77,8 +77,8 @@ public static class ZatcaSandboxCheck
             var doc = all[name](icv, pih, ZatcaService.Riyadh(DateTime.UtcNow.AddMinutes(-1)), seller) with { Number = $"SBX-{icv}-{DateTime.UtcNow:HHmmss}" };
             var s = ZatcaSigner.Sign(doc, pCert, key);
             var answer = doc.Simplified
-                ? await client.ReportAsync(environment, (pToken, pSecret), s.Xml, s.Hash, doc.Uuid, log with { Action = "report" }, CancellationToken.None)
-                : await client.ClearAsync(environment, (pToken, pSecret), s.Xml, s.Hash, doc.Uuid, log with { Action = "clear" }, CancellationToken.None);
+                ? await client.ReportAsync(environment, (pToken, pSecret), s.Xml, s.Hash, doc.Uuid, log with { Action = "report" }, ct)
+                : await client.ClearAsync(environment, (pToken, pSecret), s.Xml, s.Hash, doc.Uuid, log with { Action = "clear" }, ct);
             Step($"{(doc.Simplified ? "Report" : "Clear")} · {name} (ICV {icv})", answer);
             pih = s.Hash; icv++;
         }
