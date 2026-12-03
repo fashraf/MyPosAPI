@@ -12,8 +12,8 @@ namespace PosApi.Features.Access;
 public static class BusinessEndpoints
 {
     /* Sign-up business types, and the menu entries an owner may switch on or off (FO src/config/menuByType.ts). */
-    private static readonly HashSet<string> MenuTypes = ["retail", "grocery", "restaurant", "cafe", "bakery", "barber", "salon", "laundry", "repair", "professional", "education", "wholesale", "other"];
-    private static readonly HashSet<string> MenuEntries = ["kitchen", "collection", "restaurant", "catalog", "inventory", "ingredients", "vendors", "customers", "discounts", "finance", "zatca", "bills", "devices"];
+    internal static readonly HashSet<string> MenuTypes = ["retail", "grocery", "restaurant", "cafe", "bakery", "barber", "salon", "laundry", "repair", "professional", "education", "wholesale", "other"];
+    internal static readonly HashSet<string> MenuEntries = ["kitchen", "collection", "restaurant", "catalog", "inventory", "ingredients", "vendors", "customers", "discounts", "finance", "zatca", "bills", "devices"];
 
     public sealed record LogoBody(string? DataUrl);
 
@@ -61,7 +61,7 @@ public static class BusinessEndpoints
         }).RequireAuthorization(PermissionPolicy.For("company.edit")).WithTags("Business");
 
         /* The menu by kind of business: the type (restaurant, laundry…) and the owner's own on/off choices.
-           Read by everyone signed in to this client; changed with settings.edit. This client's row only. */
+           Read by everyone signed in to this client; set in Ayn. This client's row only. */
         app.MapGet("/api/business/menu", async (PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
         {
             var tenant = PosApi.Tenancy.TenantContext.Current;
@@ -75,24 +75,7 @@ public static class BusinessEndpoints
             return Results.Ok(new { businessType = (r?["business_type"] as string)?.Trim().ToLowerInvariant(), overrides });
         }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
 
-        app.MapPut("/api/business/menu", async (MenuBody body, PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
-        {
-            var tenant = PosApi.Tenancy.TenantContext.Current;
-            if (tenant is null) return Results.Problem(statusCode: 400, title: "No business selected.");
-            var type = body.BusinessType?.Trim().ToLowerInvariant();
-            if (type is not null && !MenuTypes.Contains(type))
-                return Results.ValidationProblem(new Dictionary<string, string[]> { ["businessType"] = ["Unknown business type."] });
-            /* Only known menu entries, only true/false: nothing else is stored. */
-            var clean = new JsonObject();
-            foreach (var (key, value) in body.Overrides ?? new Dictionary<string, bool>())
-                if (MenuEntries.Contains(key)) clean[key] = value;
-            await using var c = await control.OpenAsync(ct);
-            var update = new Dictionary<string, object?> { ["menu_json"] = clean.ToJsonString() };
-            if (type is not null) update["business_type"] = type;
-            await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id).UpdateAsync(update, cancellationToken: ct);
-            /* The audit middleware records this change (who, when, what). */
-            return Results.NoContent();
-        }).RequireAuthorization(PermissionPolicy.For("settings.edit")).RequireRateLimiting("standard").WithTags("Business");
+        /* Changing the menu is done in Ayn (POST /api/sa/clients/{id}/menu): the platform decides it per client. */
 
         /* The client's plan, for the trial banner and the Help center: read from the control database, this client's row only. */
         app.MapGet("/api/business/plan", async (PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
@@ -287,5 +270,3 @@ public static class BusinessEndpoints
     }
 }
 
-/// <summary>PUT /api/business/menu: the kind of business (optional) and the owner's own menu choices.</summary>
-internal sealed record MenuBody(string? BusinessType, Dictionary<string, bool>? Overrides);
