@@ -643,7 +643,7 @@ public static class AynEndpoints
             setup = (await Rows(db, conn, f => f.Query("core.zatca_setup").Select("environment", "status", "details_json", "last_error", "updated_at_utc", "updated_by",
                 "compliance_json_enc", "production_json_enc"), ct)).FirstOrDefault(),
             counts = (await Rows(db, conn, f => f.Query("sales.sale").Where("sold_at_utc", ">=", today.AddDays(-30))
-                .SelectRaw("COUNT(*) AS total, COUNT(zatca_qr) AS with_qr, COUNT(zatca_hash) AS signed, MAX(zatca_icv) AS last_icv, MAX(sold_at_utc) AS last_at"), ct)).First(),
+                .SelectRaw("COUNT(*) AS total, COUNT(NULLIF(zatca_qr, '')) AS with_qr, COUNT(NULLIF(zatca_hash, '')) AS signed, MAX(zatca_icv) AS last_icv, MAX(sold_at_utc) AS last_at"), ct)).First(),
             chain = await Rows(db, conn, f => f.Query("sales.zatca_chain"), ct),
         }, ct);
         var items = ok.Select(x =>
