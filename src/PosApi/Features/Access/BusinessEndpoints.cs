@@ -1,5 +1,6 @@
 using PosApi.Auth;
 using PosApi.Data;
+using System.Text.Json.Nodes;
 using SqlKata.Execution;
 
 namespace PosApi.Features.Access;
@@ -10,6 +11,10 @@ namespace PosApi.Features.Access;
 /// </summary>
 public static class BusinessEndpoints
 {
+    /* Sign-up business types, and the menu entries an owner may switch on or off (FO src/config/menuByType.ts). */
+    private static readonly HashSet<string> MenuTypes = ["retail", "grocery", "restaurant", "cafe", "bakery", "barber", "salon", "laundry", "repair", "professional", "education", "wholesale", "other"];
+    private static readonly HashSet<string> MenuEntries = ["kitchen", "collection", "restaurant", "catalog", "inventory", "ingredients", "vendors", "customers", "discounts", "finance", "zatca", "bills", "devices"];
+
     public sealed record LogoBody(string? DataUrl);
 
     /// <summary>A stored logo (data URL) as an image response; SVG is refused so a logo can never carry a script.</summary>
@@ -54,6 +59,40 @@ public static class BusinessEndpoints
             await LogoStore.SaveAsync(db, conn, string.IsNullOrEmpty(url) ? null : url, user.Username, ct);
             return Results.NoContent();
         }).RequireAuthorization(PermissionPolicy.For("company.edit")).WithTags("Business");
+
+        /* The menu by kind of business: the type (restaurant, laundry…) and the owner's own on/off choices.
+           Read by everyone signed in to this client; changed with settings.edit. This client's row only. */
+        app.MapGet("/api/business/menu", async (PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
+        {
+            var tenant = PosApi.Tenancy.TenantContext.Current;
+            if (tenant is null) return Results.Ok(new { businessType = (string?)null, overrides = new JsonObject() });
+            await using var c = await control.OpenAsync(ct);
+            var r = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id)
+                .Select("business_type", "menu_json").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+            JsonObject overrides;
+            try { overrides = JsonNode.Parse(r?["menu_json"] as string ?? "{}") as JsonObject ?? new JsonObject(); }
+            catch (System.Text.Json.JsonException) { overrides = new JsonObject(); }
+            return Results.Ok(new { businessType = (r?["business_type"] as string)?.Trim().ToLowerInvariant(), overrides });
+        }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
+
+        app.MapPut("/api/business/menu", async (MenuBody body, PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
+        {
+            var tenant = PosApi.Tenancy.TenantContext.Current;
+            if (tenant is null) return Results.Problem(statusCode: 400, title: "No business selected.");
+            var type = body.BusinessType?.Trim().ToLowerInvariant();
+            if (type is not null && !MenuTypes.Contains(type))
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["businessType"] = ["Unknown business type."] });
+            /* Only known menu entries, only true/false: nothing else is stored. */
+            var clean = new JsonObject();
+            foreach (var (key, value) in body.Overrides ?? new Dictionary<string, bool>())
+                if (MenuEntries.Contains(key)) clean[key] = value;
+            await using var c = await control.OpenAsync(ct);
+            var update = new Dictionary<string, object?> { ["menu_json"] = clean.ToJsonString() };
+            if (type is not null) update["business_type"] = type;
+            await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id).UpdateAsync(update, cancellationToken: ct);
+            /* The audit middleware records this change (who, when, what). */
+            return Results.NoContent();
+        }).RequireAuthorization(PermissionPolicy.For("settings.edit")).RequireRateLimiting("standard").WithTags("Business");
 
         /* The client's plan, for the trial banner and the Help center: read from the control database, this client's row only. */
         app.MapGet("/api/business/plan", async (PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
@@ -247,3 +286,6 @@ public static class BusinessEndpoints
         }, ct);
     }
 }
+
+/// <summary>PUT /api/business/menu: the kind of business (optional) and the owner's own menu choices.</summary>
+internal sealed record MenuBody(string? BusinessType, Dictionary<string, bool>? Overrides);
