@@ -34,8 +34,10 @@ public static class CreditNoteEndpoints
         return Results.Ok(rows.Cast<IDictionary<string, object?>>().Select(Doc));
     }
 
-    private static async Task<IResult> IssueAsync(long saleId, ReturnBody body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct)
+    private static async Task<IResult> IssueAsync(long saleId, ReturnBody body, IDb db, INumberSeries numbers, ICurrentUser user,
+        PosApi.Features.Zatca.ZatcaService zatca, CancellationToken ct)
     {
+        long? zatcaDocId = null;
         var note = body.Note;
         var refund = TenantSeeder.S(note, "refundMethod") ?? "cash";
         var reason = TenantSeeder.S(note, "reason") ?? "other";
@@ -93,6 +95,15 @@ public static class CreditNoteEndpoints
                 doc["sessionId"] = sessionId?.ToString(CultureInfo.InvariantCulture); doc["issuedAt"] = iso; doc["createdAt"] = iso; doc["updatedAt"] = iso;
                 doc["issuedBy"] = TenantSeeder.S(note, "issuedBy") ?? user.Username;
 
+                /* ZATCA: a business that charges VAT signs the credit note with the branch's device (or prints phase 1). */
+                if (sale["zatca"] is JsonObject)
+                {
+                    var stamp = await zatca.StampAsync(q, tx, branchId, "credit_note", noteNo, saleId, sale, doc,
+                        Convert.ToInt64(saleRow["invoice_no"]).ToString(CultureInfo.InvariantCulture), now, L(note, "totalH"), L(note, "taxH"), ct);
+                    doc["zatca"] = PosApi.Features.Zatca.ZatcaService.StampJson(stamp);
+                    zatcaDocId = stamp.DocId;
+                }
+
                 await q.Query("sales.credit_note").InsertAsync(new Dictionary<string, object?>
                 {
                     ["note_no"] = noteNo, ["sale_id"] = saleId, ["session_id"] = sessionId, ["branch_id"] = branchId, ["refund_method"] = refund,
@@ -121,6 +132,7 @@ public static class CreditNoteEndpoints
                     { ["status"] = status, ["document_json"] = sale.ToJsonString(), ["updated_at_utc"] = now }, tx);
                 return doc;
             }, ct);
+            zatca.SendSoon(zatcaDocId, user.Username);
             return Results.Ok(result);
         }
         catch (Rule r)
@@ -132,7 +144,7 @@ public static class CreditNoteEndpoints
     internal static JsonObject Doc(IDictionary<string, object?> r) => CatalogEndpoints.Parse(r["document_json"]) ?? new JsonObject();
 
     private static decimal Dec(JsonObject o, string k) => o[k] is JsonValue v && v.TryGetValue<decimal>(out var d) ? d : 0m;
-    private static long L(JsonObject o, string k) => o[k] is JsonValue v && v.TryGetValue<long>(out var d) ? d : 0L;
+    private static long L(JsonObject o, string k) => o[k] is JsonValue v && v.TryGetValue<long>(out var d) ? d : o[k] is JsonValue v2 && v2.TryGetValue<double>(out var f) ? (long)Math.Round(f) : 0L;
 
     private static IResult Error(int status, string code, string en, string ar) => Results.Json(ApiError.Create(code, en, ar), statusCode: status);
 

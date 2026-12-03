@@ -57,6 +57,17 @@ try
 
     // SaaS mode: "dotnet PosApi.dll --create-admin you@example.com "Your Name"" creates the first super admin and prints
     // a one-time password. Needs ConnectionStrings__Control.
+    // "dotnet PosApi.dll --zatca-sandbox-check [environment] [otp]": the full ZATCA journey against ZATCA's own servers.
+    if (Array.IndexOf(args, "--zatca-sandbox-check") is var zcAt and >= 0)
+        return await PosApi.Features.Zatca.ZatcaSandboxCheck.RunAsync(builder.Configuration,
+            zcAt + 1 < args.Length ? args[zcAt + 1] : "sandbox", zcAt + 2 < args.Length ? args[zcAt + 2] : "123345");
+
+    // "dotnet PosApi.dll --zatca-samples <dir> <cert.pem> <key.pem>": write signed sample invoices to check with ZATCA's SDK.
+    if (Array.IndexOf(args, "--zatca-samples") is var zsAt and >= 0 && zsAt + 3 < args.Length)
+        return zsAt + 4 < args.Length
+            ? PosApi.Features.Zatca.ZatcaSamples.WriteRandom(args[zsAt + 1], args[zsAt + 2], args[zsAt + 3], int.Parse(args[zsAt + 4]), 7)
+            : PosApi.Features.Zatca.ZatcaSamples.WriteAll(args[zsAt + 1], args[zsAt + 2], args[zsAt + 3]);
+
     if (Array.IndexOf(args, "--create-admin") is var adminAt and >= 0 && adminAt + 1 < args.Length)
         return await PosApi.Features.SuperAdmin.SuperAdminSetup.CreateAdminAsync(builder.Configuration, args[adminAt + 1],
             adminAt + 2 < args.Length ? args[adminAt + 2] : "Super admin");
@@ -231,6 +242,9 @@ try
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PosApi.Observability.ErrorLog>());
     builder.Services.AddSingleton<PosApi.Observability.ServerSampler>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PosApi.Observability.ServerSampler>());
+    builder.Services.AddSingleton<PosApi.Features.Zatca.ZatcaClient>();
+    builder.Services.AddSingleton<PosApi.Features.Zatca.ZatcaService>();
+    builder.Services.AddHostedService<PosApi.Features.Zatca.ZatcaWorker>();   // sends and retries ZATCA documents for every client
     builder.Services.AddSingleton<PosApi.Features.OrderLight.OrderFeed>();   // new orders in memory, for the order light
     builder.Services.AddScoped<ILanguageContext, LanguageContext>();
 
@@ -546,7 +560,7 @@ try
     PosApi.Features.Store.TenantStoreEndpoints.MapTenantStoreEndpoints(app);
     PosApi.Features.Orders.OrderTimelineEndpoints.MapOrderTimelineEndpoints(app);
     PosApi.Features.Sales.CreditNoteEndpoints.MapCreditNoteEndpoints(app);
-    PosApi.Features.Zatca.ZatcaSetupEndpoints.MapZatcaSetupEndpoints(app);
+    PosApi.Features.Zatca.ZatcaEndpoints.MapZatcaEndpoints(app);
     PosApi.Features.SuperAdmin.SuperAdminEndpoints.MapSuperAdminEndpoints(app);
     PosApi.Features.Access.BusinessEndpoints.MapBusinessEndpoints(app);
     PosApi.Features.Notifications.NotificationEndpoints.MapNotificationEndpoints(app);

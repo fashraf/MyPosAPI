@@ -3,6 +3,8 @@ using System.Text.Json.Nodes;
 using PosApi.Auth;
 using PosApi.Common;
 using PosApi.Data;
+using PosApi.Features.Zatca;
+using ZatcaStamp = PosApi.Features.Zatca.ZStamp;
 using PosApi.Data.Seeding;
 using PosApi.Features.Catalog;
 using SqlKata.Execution;
@@ -34,9 +36,10 @@ public static class SalesEndpoints
     public sealed record StockMove(string ItemId, decimal Quantity);
     public sealed record VoidRequest(string Reason, string? Code, string? VoidedBy, string? ReplacedByInvoice = null);
 
-    private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, HttpContext http, CancellationToken ct)
+    private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, HttpContext http, ZatcaService zatca, CancellationToken ct)
     {
         var sale = body.Sale;
+        long? zatcaDocId = null;
         var key = body.IdempotencyKey ?? TenantSeeder.S(sale, "idempotencyKey");
         var branchId = TenantSeeder.S(sale, "branchId");
         var lines = TenantSeeder.Arr(sale, "lines").OfType<JsonObject>().ToList();
@@ -83,30 +86,16 @@ public static class SalesEndpoints
                 await q.Query("sales.restaurant_session").Where("session_id", sessionId)
                     .UpdateAsync(new Dictionary<string, object?> { ["last_order_no"] = orderNo, ["updated_at_utc"] = DateTime.UtcNow }, tx);
 
-                /* ZATCA chain for this branch's EGS unit — only when the till stamped the order, i.e. the business charges
-                   tax with Phase 2 on (WEB-06). A till that sends its tax snapshot without a stamp is not registered. */
-                var stampIt = sale["zatca"] is JsonObject || sale["tax"] is null;
-                long icv = 0; string pih = "", hash = "", qr = "", uuid = "";
-                var egs = $"EGS-{branchId.ToUpperInvariant()}-01";
                 var now = DateTime.UtcNow;
                 var issuedAt = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
                 var invoiceNumber = invoiceNo.ToString(CultureInfo.InvariantCulture);
-                if (stampIt)
-                {
-                var chain = await q.Query("sales.zatca_chain").Where("egs_unit_id", egs).FirstOrDefaultAsync(tx);
-                icv = chain is null ? 1 : Convert.ToInt64(((IDictionary<string, object?>)chain)["icv"]) + 1;
-                pih = chain is null ? Zatca.GenesisPih : (string)((IDictionary<string, object?>)chain)["last_hash"]!;
-                var company = await q.Query("core.company").OrderBy("company_id").FirstOrDefaultAsync(tx) as IDictionary<string, object?>;
-                var seller = company?["name_ar"] as string ?? company?["name_en"] as string ?? "MyPOS";
-                var vat = company?["vat_number"] as string ?? "";
-                uuid = Guid.NewGuid().ToString();
-                (hash, qr) = Zatca.Stamp(uuid, icv, pih, invoiceNumber, issuedAt, seller, vat, total, tax,
-                    lines.Select(l => new Zatca.StampLine(TenantSeeder.S(l, "itemId") ?? "", D(l, "quantity"), L(l, "unitPriceH"), L(l, "discountH"))));
-                if (chain is null)
-                    await q.Query("sales.zatca_chain").InsertAsync(new Dictionary<string, object?> { ["egs_unit_id"] = egs, ["icv"] = icv, ["last_hash"] = hash, ["updated_at_utc"] = now }, tx);
-                else
-                    await q.Query("sales.zatca_chain").Where("egs_unit_id", egs).UpdateAsync(new Dictionary<string, object?> { ["icv"] = icv, ["last_hash"] = hash, ["updated_at_utc"] = now }, tx);
-                }
+                /* ZATCA: signed by the branch's device when it is connected (phase 2), otherwise the phase 1 QR — and only
+                   when the business charges VAT (WEB-06: a till that sends its tax snapshot without a stamp is not registered). */
+                var stampIt = sale["zatca"] is JsonObject || sale["tax"] is null;
+                ZatcaStamp? stamp = stampIt
+                    ? await zatca.StampAsync(q, tx, branchKey, "invoice", invoiceNo, invoiceNo, sale, null, null, now, total, tax, ct)
+                    : null;
+                zatcaDocId = stamp?.DocId;
 
                 /* The document the till keeps, with the server's numbers and stamp. */
                 /* The sale's key is its invoice number: unique, numeric, 1, 2, 3 … */
@@ -140,17 +129,8 @@ public static class SalesEndpoints
                         sale["cashierName"] = document["cashierName"]!.DeepClone();
                     }
                 }
-                if (!stampIt) document.Remove("zatca");
-                else
-                {
-                var zatca = document["zatca"] as JsonObject ?? new JsonObject();
-                zatca["uuid"] = uuid; zatca["icv"] = icv; zatca["invoiceHash"] = hash; zatca["previousInvoiceHash"] = pih;
-                zatca["qrBase64"] = qr; zatca["egsUnitId"] = egs;
-                zatca["invoiceType"] = TenantSeeder.S(sale, "customerId") is null ? "simplified" : "standard";
-                zatca["reportingStatus"] ??= "pending";
-                zatca["messages"] ??= new JsonArray();
-                document["zatca"] = zatca;
-                }
+                if (stamp is null) document.Remove("zatca");
+                else document["zatca"] = ZatcaService.StampJson(stamp);
 
                 await q.Query("sales.sale").InsertAsync(new Dictionary<string, object?>
                 {
@@ -160,8 +140,8 @@ public static class SalesEndpoints
                     ["created_by_id"] = RestaurantSessionEndpoints.UserKey(user.UserId), ["item_count"] = lines.Sum(l => D(l, "quantity")),
                     ["subtotal_h"] = subtotal, ["discount_h"] = discount, ["tax_h"] = tax, ["total_h"] = total,
                     ["tendered_h"] = sale["tenderedH"] is JsonValue ? L(sale, "tenderedH") : null, ["change_h"] = L(sale, "changeH"),
-                    ["idempotency_key"] = key, ["zatca_uuid"] = uuid, ["zatca_icv"] = icv, ["zatca_pih"] = pih,
-                    ["zatca_hash"] = hash, ["zatca_qr"] = qr, ["sold_at_utc"] = now, ["document_json"] = document.ToJsonString(),
+                    ["idempotency_key"] = key, ["zatca_uuid"] = stamp?.Uuid ?? "", ["zatca_icv"] = stamp?.Icv ?? 0, ["zatca_pih"] = stamp?.Pih ?? "",
+                    ["zatca_hash"] = stamp?.Hash ?? "", ["zatca_qr"] = stamp?.Qr ?? "", ["sold_at_utc"] = now, ["document_json"] = document.ToJsonString(),
                     ["updated_at_utc"] = now,
                 }, tx);
 
@@ -212,6 +192,8 @@ public static class SalesEndpoints
                 /* "New order" email/SMS to the people the business chose — after the response, never slowing the till. */
                 var alertDoc = doc.DeepClone().AsObject();
                 PosApi.Features.Notifications.Notifier.InBackground(http.RequestServices, n => n.OrderAlertAsync("new", alertDoc, null, CancellationToken.None));
+                /* Signed: report it to ZATCA now, after the response (the worker retries if this fails). */
+                zatca.SendSoon(zatcaDocId, user.Username);
             }
             return Results.Ok(doc);
         }
@@ -256,8 +238,9 @@ public static class SalesEndpoints
     }
 
     /// <summary>Cancel a sale: it stays on record (an issued invoice is never deleted) and its stock goes back.</summary>
-    private static async Task<IResult> VoidAsync(long saleId, VoidRequest body, IDb db, ICurrentUser user, HttpContext http, CancellationToken ct)
+    private static async Task<IResult> VoidAsync(long saleId, VoidRequest body, IDb db, ICurrentUser user, HttpContext http, INumberSeries numbers, ZatcaService zatca, CancellationToken ct)
     {
+        long? zatcaDocId = null;
         if (string.IsNullOrWhiteSpace(body.Reason)) return Error(422, "reason_required", "Give a reason for cancelling.", "اذكر سبب الإلغاء.");
         var actor = string.IsNullOrWhiteSpace(body.VoidedBy) ? user.Username : body.VoidedBy!;
         try
@@ -279,6 +262,15 @@ public static class SalesEndpoints
                     .Where("status", "open").Select("session_id").FirstOrDefaultAsync(tx);
                 long? voidSession = openDay is null ? null : Convert.ToInt64(((IDictionary<string, object?>)openDay)["session_id"]);
                 if (voidSession is not null) document["voidSessionId"] = voidSession.Value.ToString(CultureInfo.InvariantCulture);
+                /* An invoice ZATCA has (or will have) is cancelled with a credit note for its full amount. */
+                if (await q.Query("sales.zatca_document").Where("doc_type", "invoice").Where("sale_id", saleId).ExistsAsync(tx))
+                {
+                    var noteNo = await numbers.NextAsync(conn, tx, "credit_note");
+                    var stamp = await zatca.StampAsync(q, tx, Convert.ToInt64(row["branch_id"]), "credit_note", noteNo, saleId, document, null,
+                        Convert.ToInt64(row["invoice_no"]).ToString(CultureInfo.InvariantCulture), now, Convert.ToInt64(row["total_h"]), Convert.ToInt64(row["tax_h"]), ct);
+                    zatcaDocId = stamp.DocId;
+                    if (document["zatca"] is JsonObject z) { z["cancelNoteNo"] = noteNo; z["cancelNoteQr"] = stamp.Qr; }
+                }
                 await q.Query("sales.sale").Where("sale_id", saleId).UpdateAsync(new Dictionary<string, object?>
                 {
                     ["status"] = "voided", ["void_reason"] = body.Reason, ["voided_at_utc"] = now, ["voided_by"] = actor, ["void_session_id"] = voidSession,
@@ -296,6 +288,7 @@ public static class SalesEndpoints
             var edited = !string.IsNullOrWhiteSpace(body.ReplacedByInvoice);
             var why = edited ? $"Replaced by invoice {body.ReplacedByInvoice}. Reason: {body.Reason}" : $"Reason: {body.Reason} (by {actor})";
             PosApi.Features.Notifications.Notifier.InBackground(http.RequestServices, n => n.OrderAlertAsync(edited ? "edited" : "cancelled", voidDoc, why, CancellationToken.None));
+            zatca.SendSoon(zatcaDocId, user.Username);
             return Results.Ok(doc);
         }
         catch (RuleException r)
