@@ -59,16 +59,18 @@ public static class BusinessEndpoints
         app.MapGet("/api/business/plan", async (PosApi.Tenancy.ControlStore control, CancellationToken ct) =>
         {
             var tenant = PosApi.Tenancy.TenantContext.Current;
-            if (tenant is null) return Results.Ok(new { plan = (string?)null, isTrial = false, trialDays = (int?)null, startsUtc = (DateTime?)null, endsUtc = (DateTime?)null, daysLeft = (int?)null });
+            if (tenant is null) return Results.Ok(new { plan = (string?)null, businessType = (string?)null, isTrial = false, trialDays = (int?)null, startsUtc = (DateTime?)null, endsUtc = (DateTime?)null, daysLeft = (int?)null });
             await using var c = await control.OpenAsync(ct);
             var r = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id)
-                .Select("plan_code", "is_trial", "trial_days", "subscription_starts", "subscription_ends").GetAsync(cancellationToken: ct))
+                .Select("plan_code", "is_trial", "trial_days", "subscription_starts", "subscription_ends", "business_type").GetAsync(cancellationToken: ct))
                 .Cast<IDictionary<string, object?>>().FirstOrDefault();
             DateTime? D(object? v) => v is DateTime d ? DateTime.SpecifyKind(d, DateTimeKind.Utc) : null;
             var ends = D(r?["subscription_ends"]);
             return Results.Ok(new
             {
                 plan = r?["plan_code"] as string,
+                /* What the business is (restaurant, laundry, barber…): the tour and Help speak to it. */
+                businessType = (r?["business_type"] as string)?.Trim().ToLowerInvariant(),
                 isTrial = r?["is_trial"] is true,
                 trialDays = r?["trial_days"] is null ? (int?)null : Convert.ToInt32(r["trial_days"]),
                 startsUtc = D(r?["subscription_starts"]),
