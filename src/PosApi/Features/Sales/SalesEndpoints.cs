@@ -83,24 +83,30 @@ public static class SalesEndpoints
                 await q.Query("sales.restaurant_session").Where("session_id", sessionId)
                     .UpdateAsync(new Dictionary<string, object?> { ["last_order_no"] = orderNo, ["updated_at_utc"] = DateTime.UtcNow }, tx);
 
-                /* ZATCA chain for this branch's EGS unit. */
+                /* ZATCA chain for this branch's EGS unit — only when the till stamped the order, i.e. the business charges
+                   tax with Phase 2 on (WEB-06). A till that sends its tax snapshot without a stamp is not registered. */
+                var stampIt = sale["zatca"] is JsonObject || sale["tax"] is null;
+                long icv = 0; string pih = "", hash = "", qr = "", uuid = "";
                 var egs = $"EGS-{branchId.ToUpperInvariant()}-01";
+                var now = DateTime.UtcNow;
+                var issuedAt = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+                var invoiceNumber = invoiceNo.ToString(CultureInfo.InvariantCulture);
+                if (stampIt)
+                {
                 var chain = await q.Query("sales.zatca_chain").Where("egs_unit_id", egs).FirstOrDefaultAsync(tx);
-                var icv = chain is null ? 1 : Convert.ToInt64(((IDictionary<string, object?>)chain)["icv"]) + 1;
-                var pih = chain is null ? Zatca.GenesisPih : (string)((IDictionary<string, object?>)chain)["last_hash"]!;
+                icv = chain is null ? 1 : Convert.ToInt64(((IDictionary<string, object?>)chain)["icv"]) + 1;
+                pih = chain is null ? Zatca.GenesisPih : (string)((IDictionary<string, object?>)chain)["last_hash"]!;
                 var company = await q.Query("core.company").OrderBy("company_id").FirstOrDefaultAsync(tx) as IDictionary<string, object?>;
                 var seller = company?["name_ar"] as string ?? company?["name_en"] as string ?? "MyPOS";
                 var vat = company?["vat_number"] as string ?? "";
-                var now = DateTime.UtcNow;
-                var issuedAt = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
-                var uuid = Guid.NewGuid().ToString();
-                var invoiceNumber = invoiceNo.ToString(CultureInfo.InvariantCulture);
-                var (hash, qr) = Zatca.Stamp(uuid, icv, pih, invoiceNumber, issuedAt, seller, vat, total, tax,
+                uuid = Guid.NewGuid().ToString();
+                (hash, qr) = Zatca.Stamp(uuid, icv, pih, invoiceNumber, issuedAt, seller, vat, total, tax,
                     lines.Select(l => new Zatca.StampLine(TenantSeeder.S(l, "itemId") ?? "", D(l, "quantity"), L(l, "unitPriceH"), L(l, "discountH"))));
                 if (chain is null)
                     await q.Query("sales.zatca_chain").InsertAsync(new Dictionary<string, object?> { ["egs_unit_id"] = egs, ["icv"] = icv, ["last_hash"] = hash, ["updated_at_utc"] = now }, tx);
                 else
                     await q.Query("sales.zatca_chain").Where("egs_unit_id", egs).UpdateAsync(new Dictionary<string, object?> { ["icv"] = icv, ["last_hash"] = hash, ["updated_at_utc"] = now }, tx);
+                }
 
                 /* The document the till keeps, with the server's numbers and stamp. */
                 /* The sale's key is its invoice number: unique, numeric, 1, 2, 3 … */
@@ -134,6 +140,9 @@ public static class SalesEndpoints
                         sale["cashierName"] = document["cashierName"]!.DeepClone();
                     }
                 }
+                if (!stampIt) document.Remove("zatca");
+                else
+                {
                 var zatca = document["zatca"] as JsonObject ?? new JsonObject();
                 zatca["uuid"] = uuid; zatca["icv"] = icv; zatca["invoiceHash"] = hash; zatca["previousInvoiceHash"] = pih;
                 zatca["qrBase64"] = qr; zatca["egsUnitId"] = egs;
@@ -141,6 +150,7 @@ public static class SalesEndpoints
                 zatca["reportingStatus"] ??= "pending";
                 zatca["messages"] ??= new JsonArray();
                 document["zatca"] = zatca;
+                }
 
                 await q.Query("sales.sale").InsertAsync(new Dictionary<string, object?>
                 {
