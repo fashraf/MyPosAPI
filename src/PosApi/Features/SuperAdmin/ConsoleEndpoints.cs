@@ -59,6 +59,34 @@ public static class ConsoleEndpoints
         g.MapGet("/clients/{id:long}/issues", (long id) => Results.Ok(Array.Empty<object>()));
         g.MapGet("/clients/{id:long}/activity", (long id, ControlStore c, CancellationToken ct) => AuditRowsAsync(c, id, 40, ct));
         g.MapGet("/clients/{id:long}/transactions", TransactionsAsync);
+        /* Menu by kind of business, per client: read and set here; the client's POSMAIN reads it (GET /api/business/menu). */
+        g.MapGet("/clients/{id:long}/menu", async (long id, ControlStore control, CancellationToken ct) =>
+        {
+            await using var c = await control.OpenAsync(ct);
+            var r = (await control.Query(c).Query("control.tenant").Where("tenant_id", id).Select("business_type", "menu_json").GetAsync(cancellationToken: ct))
+                .Cast<IDictionary<string, object?>>().FirstOrDefault();
+            if (r is null) return Results.NotFound();
+            JsonObject overrides;
+            try { overrides = JsonNode.Parse(r["menu_json"] as string ?? "{}") as JsonObject ?? new JsonObject(); }
+            catch (System.Text.Json.JsonException) { overrides = new JsonObject(); }
+            return Results.Ok(new { businessType = (r["business_type"] as string)?.Trim().ToLowerInvariant(), overrides });
+        });
+        g.MapPost("/clients/{id:long}/menu", async (long id, MenuBody body, ControlStore control, ICurrentUser u, HttpContext h, CancellationToken ct) =>
+        {
+            var type = body.BusinessType?.Trim().ToLowerInvariant();
+            if (type is not null && !PosApi.Features.Access.BusinessEndpoints.MenuTypes.Contains(type))
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["businessType"] = ["Unknown business type."] });
+            var clean = new JsonObject();
+            foreach (var (key, value) in body.Overrides ?? new Dictionary<string, bool>())
+                if (PosApi.Features.Access.BusinessEndpoints.MenuEntries.Contains(key)) clean[key] = value;
+            await using var c = await control.OpenAsync(ct);
+            var update = new Dictionary<string, object?> { ["menu_json"] = clean.ToJsonString() };
+            if (type is not null) update["business_type"] = type;
+            var n = await control.Query(c).Query("control.tenant").Where("tenant_id", id).UpdateAsync(update, cancellationToken: ct);
+            if (n == 0) return Results.NotFound();
+            var audit = await Record(control, id, "client.menu", string.Concat("Menu set", type is null ? "" : string.Concat(" · ", type)), null, null, null, u, h, ct);
+            return Results.Ok(new { ok = true, audit });
+        });
         g.MapPost("/clients", CreateAsync);
         g.MapPost("/clients/{id:long}", UpdateAsync);
         g.MapPost("/clients/{id:long}/suspend", (long id, SuspendBody b, ControlStore c, ClientMetrics m, ICurrentUser u, HttpContext h, CancellationToken ct) =>
@@ -881,3 +909,6 @@ public static class ConsoleEndpoints
         catch { return null; }
     }
 }
+
+/// <summary>Ayn: a client's kind of business and its menu on/off choices.</summary>
+internal sealed record MenuBody(string? BusinessType, Dictionary<string, bool>? Overrides);
