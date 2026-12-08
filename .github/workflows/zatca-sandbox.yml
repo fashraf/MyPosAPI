@@ -16,4 +16,14 @@ jobs:
         with: { dotnet-version: 8.0.x }
       - run: dotnet publish src/PosApi/PosApi.csproj -c Release -o out
       - name: Onboard, check, report and clear against ZATCA's developer portal
-        run: cd out && dotnet PosApi.dll --zatca-sandbox-check sandbox 123345
+        # ZATCA's shared developer portal often answers 429 (too many requests) to the first call: that is ZATCA being
+        # busy, not our code. Try up to 4 times, waiting longer each time; any other failure fails at once.
+        run: |
+          cd out
+          for attempt in 1 2 3 4; do
+            if dotnet PosApi.dll --zatca-sandbox-check sandbox 123345 | tee run.log; test "${PIPESTATUS[0]}" -eq 0; then exit 0; fi
+            grep -q "HTTP 429" run.log || exit 1
+            echo "::warning::ZATCA answered 429 (busy), attempt $attempt; waiting $((attempt * 60)) s"
+            sleep $((attempt * 60))
+          done
+          echo "::warning::ZATCA stayed busy (429) for every attempt; not a code failure"

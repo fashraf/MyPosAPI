@@ -46,11 +46,15 @@ tok = login.get("accessToken") or login.get("token")
 check("ayn sign-in", s == 200 and tok, login)
 
 s, cur = call("GET", "/api/sa/messaging/default", token=tok)
-profile = {**(cur or {}), "smsEnabled": True, "smsProvider": "msegat", "smsUser": "TestUser", "smsSender": "TestSender", "smsKey": "test-key-not-real", "smsEvents": ["signup_code", "login_otp", "forgot_password"]}
+profile = {**(cur or {}), "smsEnabled": True, "smsProvider": "msegat", "smsUser": "TestUser", "smsSender": "TestSender", "smsKey": "test-key-not-real"}
 s, _ = call("PUT", "/api/sa/messaging/default", profile, tok)
 check("save default SMS account", s in (200, 204), _)
-s, cur = call("GET", "/api/sa/messaging/default", token=tok)
-check("chosen SMS actions saved", sorted(cur.get("smsEvents") or []) == ["forgot_password", "login_otp", "signup_code"], cur)
+s, cur = call("PUT", "/api/sa/settings/notifications", {"smsEvents": ["signup_code", "login_otp", "forgot_password"]}, tok)
+s, cur = call("GET", "/api/sa/settings/notifications", token=tok)
+check("platform-wide SMS actions saved (Ayn → Settings)", sorted(cur.get("smsEvents") or []) == ["forgot_password", "login_otp", "signup_code"], cur)
+s, _ = call("PUT", "/api/sa/messaging/default", {**profile, "smsKey": None, "smsEvents": ["welcome"]}, tok)
+s, cur = call("GET", "/api/sa/settings/notifications", token=tok)
+check("saving an account does not change the platform choice", sorted(cur.get("smsEvents") or []) == ["forgot_password", "login_otp", "signup_code"], cur)
 
 answer.update(code="M0029", message="Invalid Sender")
 s, res = call("POST", "/api/sa/messaging/default/test", {"mobile": "0551234567"}, tok)
@@ -74,13 +78,17 @@ time.sleep(1)
 check("sign-up activation code sent by SMS", len(received) == before + 1 and "activation" in received[-1]["msg"], received[before:])
 
 # Switch sign-up code off → no SMS spent.
-call("PUT", "/api/sa/messaging/default", {**profile, "smsKey": None, "smsEvents": ["login_otp"]}, tok)
+call("PUT", "/api/sa/settings/notifications", {"smsEvents": ["login_otp"]}, tok)
 before = len(received)
 reg["owner"]["email"] = f"sms{n}b@example.test"; reg["owner"]["mobile"] = f"05{(n + 1) % 100000000:08d}"
 s, out = call("POST", "/api/auth/register", reg)
 time.sleep(1)
 check("sign-up SMS switched off → nothing sent", s == 200 and len(received) == before, received[before:])
 
+call("PUT", "/api/sa/settings/notifications", {"smsEvents": ["signup_code", "login_otp", "forgot_password"]}, tok)
+answer.update(code="M0037", message="Unable to send SMS. Your Static IP address is not registered")
+s, res = call("POST", "/api/sa/messaging/default/test", {"mobile": "0551234567"}, tok)
+check("M0037 explained: register the server's IP with Msegat", "ip address is not registered" in ((res or [{}])[0].get("error") or "").lower(), res)
 call("PUT", "/api/sa/messaging/default", {**profile, "smsKey": None, "smsEnabled": False}, tok)
 print(f"\n{'ALL PASS' if fails == 0 else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

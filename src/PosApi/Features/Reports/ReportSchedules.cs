@@ -8,7 +8,7 @@ using SqlKata.Execution;
 
 namespace PosApi.Features.Reports;
 
-public sealed record ReportScheduleBody(string? Name, string[]? Recipients, DateTime? FirstRunAtUtc, int? RepeatHours, bool? Enabled);
+public sealed record ReportScheduleBody(string? Name, string[]? Recipients, DateTime? FirstRunAtUtc, int? RepeatHours, bool? Enabled, string[]? Sections = null);
 
 /// <summary>Ayn → Administrator → Email reports: who gets the platform report, from when, and how often.</summary>
 public static class ReportEndpoints
@@ -21,6 +21,7 @@ public static class ReportEndpoints
         var g = app.MapGroup("/api/sa/reports").WithTags("Ayn").RequireRateLimiting("standard")
             .RequireAuthorization(p => p.RequireRole(SuperAdmin.SuperAdminEndpoints.Role));
         g.MapGet("", ListAsync);
+        g.MapGet("/sections", () => Results.Ok(ReportSections.All.Select(x => new { id = x.Id, label = x.Label })));
         g.MapPost("", (ReportScheduleBody b, ControlStore c, ICurrentUser u, CancellationToken ct) => SaveAsync(null, b, c, u, ct));
         g.MapPut("/{id:int}", (int id, ReportScheduleBody b, ControlStore c, ICurrentUser u, CancellationToken ct) => SaveAsync(id, b, c, u, ct));
         g.MapDelete("/{id:int}", async (int id, ControlStore c, CancellationToken ct) =>
@@ -35,11 +36,11 @@ public static class ReportEndpoints
             return r is null ? Results.NotFound() : Results.Ok(r);
         });
         /* What the email will look like, for the last N hours, without sending it. */
-        g.MapGet("/preview", async (int? hours, PlatformReport report, CancellationToken ct) =>
+        g.MapGet("/preview", async (int? hours, string? sections, PlatformReport report, CancellationToken ct) =>
         {
             var to = DateTime.UtcNow;
             var data = await report.BuildAsync(to.AddHours(-Math.Clamp(hours ?? 24, 1, 24 * 31)), to, ct);
-            var (subject, html) = PlatformReport.Email("Preview", data);
+            var (subject, html) = PlatformReport.Email("Preview", data, ReportSections.Parse(sections));
             return Results.Ok(new { subject, html, data });
         });
     }
@@ -60,6 +61,7 @@ public static class ReportEndpoints
             recipients = ((string)r["recipients"]!).Split(',', StringSplitOptions.RemoveEmptyEntries),
             firstRunAtUtc = U("first_run_at_utc"), repeatHours = Convert.ToInt32(r["repeat_hours"], CultureInfo.InvariantCulture),
             enabled = (bool)r["enabled"]!, nextRunAtUtc = U("next_run_at_utc"), lastRunAtUtc = U("last_run_at_utc"),
+            sections = ReportSections.Parse(r.TryGetValue("sections", out var sec) ? sec as string : null).OrderBy(x => Array.IndexOf(ReportSections.Ids, x)).ToArray(),
             lastStatus = r["last_status"] as string, lastError = r["last_error"] as string, updatedAtUtc = U("updated_at_utc"), updatedBy = r["updated_by"] as string,
         };
     }
@@ -75,11 +77,13 @@ public static class ReportEndpoints
         if (to.Count > 20) return Bad("recipients", "Up to 20 email addresses.");
         if (b.RepeatHours is not { } repeat || !Repeats.Contains(repeat)) return Bad("repeatHours", "Choose how often it repeats.");
         if (b.FirstRunAtUtc is not { } first) return Bad("firstRunAtUtc", "Choose when the first report is sent.");
+        var sections = (b.Sections ?? ReportSections.Ids).Where(ReportSections.Ids.Contains).Distinct().ToArray();
+        if (sections.Length == 0) return Bad("sections", "Tick at least one thing for the report to show.");
         first = DateTime.SpecifyKind(first.ToUniversalTime(), DateTimeKind.Utc);
         var row = new Dictionary<string, object?>
         {
             ["name"] = name, ["recipients"] = string.Join(',', to), ["first_run_at_utc"] = first, ["repeat_hours"] = repeat,
-            ["enabled"] = b.Enabled ?? true, ["next_run_at_utc"] = ReportRunner.Next(first, repeat, DateTime.UtcNow),
+            ["enabled"] = b.Enabled ?? true, ["sections"] = string.Join(',', sections), ["next_run_at_utc"] = ReportRunner.Next(first, repeat, DateTime.UtcNow),
             ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = u.Username,
         };
         await using var conn = await c.OpenAsync(ct);
@@ -112,7 +116,7 @@ public sealed class ReportRunner(ControlStore control, PlatformReport report, IS
         var repeat = Convert.ToInt32(row["repeat_hours"], CultureInfo.InvariantCulture);
         var now = DateTime.UtcNow;
         var data = await report.BuildAsync(now.AddHours(-repeat), now, ct);
-        var (subject, html) = PlatformReport.Email((string)row["name"]!, data);
+        var (subject, html) = PlatformReport.Email((string)row["name"]!, data, ReportSections.Parse(row.TryGetValue("sections", out var sec) ? sec as string : null));
         var to = ((string)row["recipients"]!).Split(',', StringSplitOptions.RemoveEmptyEntries);
         var failures = new List<string>();
         TenantContext.Current = null;   // the platform's default email account
