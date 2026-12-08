@@ -45,12 +45,7 @@ public static class SmsEvents
         "new_order" => NewOrder, _ when evt.StartsWith("order_", StringComparison.Ordinal) => OrderEvents, _ => evt,
     };
 
-    public static bool Allowed(MessagingProfile p, string evt)
-    {
-        if (evt == "test") return true;
-        var on = p.SmsEvents ?? Defaults;
-        return on.Contains(For(evt));
-    }
+    public static bool Allowed(string[] platform, string evt) => evt == "test" || platform.Contains(For(evt));
 }
 
 /// <summary>The account actually used to send, with secrets decrypted. Server-side only.</summary>
@@ -83,6 +78,28 @@ public sealed class MessagingStore(ControlStore control)
         catch { return null; }
     }
 
+    /// <summary>The platform-wide choice of which actions send an SMS (kept on the default account's row, tenant 0).</summary>
+    public async Task<string[]> PlatformSmsEventsAsync(CancellationToken ct)
+    {
+        try { return (await GetAsync(0, ct))?.SmsEvents ?? SmsEvents.Defaults; }
+        catch (Exception) { return SmsEvents.Defaults; }
+    }
+
+    public async Task SavePlatformSmsEventsAsync(string[] events, string? who, CancellationToken ct)
+    {
+        var picked = events.Where(SmsEvents.All.Contains).Distinct().ToArray();
+        var value = picked.Length > 0 ? string.Join(',', picked) : "none";
+        await using var c = await control.OpenAsync(ct);
+        var q = control.Query(c).Query("control.messaging_profile");
+        var n = await q.Clone().Where("tenant_id", 0).UpdateAsync(new Dictionary<string, object?> { ["sms_events"] = value, ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = who }, cancellationToken: ct);
+        if (n == 0)
+            await q.InsertAsync(new Dictionary<string, object?>
+            {
+                ["tenant_id"] = 0L, ["use_default"] = false, ["email_enabled"] = false, ["sms_enabled"] = false, ["smtp_security"] = "ssl",
+                ["sms_events"] = value, ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = who,
+            }, cancellationToken: ct);
+    }
+
     public async Task SaveAsync(long tenantId, MessagingProfile p, string? who, CancellationToken ct)
     {
         var old = await RowAsync(tenantId, ct);
@@ -96,7 +113,8 @@ public sealed class MessagingStore(ControlStore control)
             ["from_email"] = Clean(p.FromEmail), ["from_name"] = Clean(p.FromName), ["reply_to"] = Clean(p.ReplyTo),
             ["sms_enabled"] = p.SmsEnabled, ["sms_provider"] = Clean(p.SmsProvider), ["sms_sender"] = Clean(p.SmsSender),
             ["sms_user"] = Clean(p.SmsUser), ["sms_key_enc"] = Keep(p.SmsKey, "sms_key_enc"),
-            ["sms_events"] = p.SmsEvents is null ? old?["sms_events"] as string : (p.SmsEvents.Where(PosApi.Features.Notifications.SmsEvents.All.Contains).Distinct().ToArray() is { Length: > 0 } picked ? string.Join(',', picked) : "none"),
+            /* Which actions send an SMS is one platform-wide setting (Ayn → Settings → Client notifications), not per account. */
+            ["sms_events"] = old?["sms_events"] as string,
             ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = who,
         };
         await using var c = await control.OpenAsync(ct);

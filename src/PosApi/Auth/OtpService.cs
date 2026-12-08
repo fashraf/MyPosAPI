@@ -123,7 +123,8 @@ public sealed class OtpService : IOtpService
                         }
                         /* The same code by SMS to the person's own mobile when "code by SMS" is on and an SMS account is set. */
                         Task? sms = null;
-                        if (!string.IsNullOrWhiteSpace(smsTo) && settings.OtpSms && purpose != "register")
+                        /* Whether the code also goes by SMS is the platform's choice (Ayn → Settings → Client notifications), checked in SmsAsync. */
+                        if (!string.IsNullOrWhiteSpace(smsTo) && purpose != "register")
                         {
                             var text = $"{business}: {code} is your {(purpose == "reset" ? "password reset" : "sign-in")} code. Valid {minutes} min. / رمز التحقق: {code}";
                             sms = notifier.SmsAsync(purpose == "reset" ? "forgot_password" : "otp", smsTo!, text, identifier, CancellationToken.None);

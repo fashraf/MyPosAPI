@@ -42,16 +42,24 @@ s, pv = call("GET", "/api/sa/reports/preview?hours=24", token=tok)
 check("preview builds", s == 200 and "Sales" in pv["html"] and "API speed" in pv["html"] and "sign-ins" in pv["subject"], pv if s != 200 else pv["subject"])
 check("preview has every client", s == 200 and len(pv["data"]["rows"]) == pv["data"]["clients"], pv.get("data", {}).get("clients"))
 
+s, secs = call("GET", "/api/sa/reports/sections", token=tok)
+check("report sections listed (sign-ins, failed sign-ins, business days, API/DB errors …)", s == 200 and {"logins", "login_failed", "sessions", "api_errors", "db_errors", "orders"} <= {x["id"] for x in secs}, secs)
+s, bad = call("POST", "/api/sa/reports", {"name": "Bad", "recipients": ["a@b.sa"], "firstRunAtUtc": iso(now), "repeatHours": 24, "sections": []}, tok)
+check("a report with nothing ticked is refused", s == 422 and bad.get("field") == "sections", bad)
+s, pv = call("GET", "/api/sa/reports/preview?hours=24&sections=logins,login_failed", token=tok)
+check("only the ticked sections are in the email", s == 200 and "Failed sign-ins" in pv["html"] and ">Sales<" not in pv["html"] and "By client" not in pv["html"], pv.get("subject"))
+
 # Due one minute ago → the scheduler sends it within its next pass (every minute).
 before = mails()
 name = f"E2E report {int(time.time())}"
-s, sch = call("POST", "/api/sa/reports", {"name": name, "recipients": ["Fahad@Example.test", "ops@example.test; fahad@example.test"], "firstRunAtUtc": iso(now - timedelta(minutes=1)), "repeatHours": 24}, tok)
+s, sch = call("POST", "/api/sa/reports", {"name": name, "recipients": ["Fahad@Example.test", "ops@example.test; fahad@example.test"], "firstRunAtUtc": iso(now - timedelta(minutes=1)), "repeatHours": 24, "sections": ["orders", "sessions", "db_errors"]}, tok)
 check("schedule saved, emails cleaned and de-duplicated", s == 200 and sch["recipients"] == ["fahad@example.test", "ops@example.test"], sch)
+check("its ticked sections are kept", sch.get("sections") == ["orders", "sessions", "db_errors"], sch.get("sections"))
 nxt = datetime.fromisoformat(sch["nextRunAtUtc"].replace("Z", "+00:00"))
 check("next run is on the grid (first + 24 h)", abs((nxt - (now - timedelta(minutes=1) + timedelta(hours=24))).total_seconds()) < 5, sch["nextRunAtUtc"])
 
 # Make it due now (first run in the past on the grid: first = now - 24h + 30s → next = now + 30s).
-s, sch = call("PUT", f"/api/sa/reports/{sch['id']}", {"name": name, "recipients": sch["recipients"], "firstRunAtUtc": iso(now - timedelta(hours=24) + timedelta(seconds=20)), "repeatHours": 24}, tok)
+s, sch = call("PUT", f"/api/sa/reports/{sch['id']}", {"name": name, "recipients": sch["recipients"], "firstRunAtUtc": iso(now - timedelta(hours=24) + timedelta(seconds=20)), "repeatHours": 24, "sections": sch["sections"]}, tok)
 deadline = time.time() + 150
 while time.time() < deadline and not found(before, name): time.sleep(5)
 check("scheduler sent it by itself to every recipient", sum(1 for f in mails() - before if name in open(os.path.join(SINK, f), errors="ignore").read()) >= 2, sorted(mails() - before))

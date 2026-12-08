@@ -116,13 +116,28 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
             var (subject, html) = EmailTemplates.Order(business, kind, sale, receipt: kind != "delivered" && (kind != "new" || st.NewOrderReceipt), note);
             foreach (var to in Split(st.AlertEmails)) await EmailAsync(kind == "new" ? "new_order" : "order_" + kind, to, subject, html, inv, ct);
         }
-        var smsWanted = kind == "new" ? st.NewOrderSms : st.OrderEventsSms;
-        if (smsWanted)
+        /* Order SMS: whether they go at all is the platform's choice (Ayn → Settings → Client notifications); they go to the
+           business's alert mobiles, or its owner's mobile when it has none. */
+        var evt = kind == "new" ? "new_order" : "order_" + kind;
+        if (SmsEvents.Allowed(await accounts.PlatformSmsEventsAsync(ct), evt))
         {
             var total = sale["totalH"] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<double>(out var d) ? d / 100 : 0;
             var text = $"{business}: {(kind == "new" ? "New order" : "Order " + kind)} #{sale["orderNo"]} · invoice {inv} · SAR {total:0.00}";
-            foreach (var m in Split(st.AlertMobiles)) await SmsAsync(kind == "new" ? "new_order" : "order_" + kind, m, text, inv, ct);
+            var mobiles = Split(st.AlertMobiles).ToList();
+            if (mobiles.Count == 0 && await OwnerMobileAsync(ct) is { } owner) mobiles.Add(owner);
+            foreach (var m in mobiles) await SmsAsync(evt, m, text, inv, ct);
         }
+    }
+
+    private async Task<string?> OwnerMobileAsync(CancellationToken ct)
+    {
+        try
+        {
+            await using var c = await db.OpenAsync(ct);
+            return (await db.Query(c).Query("core.app_user").Where("role_id", "rol_owner").Where("status", "active").WhereNotNull("phone")
+                .OrderBy("user_id").Select("phone").FirstOrDefaultAsync<string?>(cancellationToken: ct)) is { Length: > 0 } p ? p : null;
+        }
+        catch (Exception) { return null; }
     }
 
     /* ------------------------------------------------------------------ email */
@@ -210,9 +225,9 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         SendResult result;
         if (p is null || !p.SmsEnabled || string.IsNullOrWhiteSpace(p.SmsProvider) || a!.SmsKey is null)
             result = new(false, "skipped", null, p is null ? "No SMS account is set up in Ayn for this client (or as the default)." : "SMS is switched off or not fully set up for this client in Ayn.");
-        else if (!SmsEvents.Allowed(p, evt))
+        else if (!SmsEvents.Allowed(await accounts.PlatformSmsEventsAsync(ct), evt))
         {
-            /* Switched off for this action in Ayn → Messaging: nothing is spent, and nothing is logged as a failure. */
+            /* Switched off for this action in Ayn → Settings → Client notifications: nothing is spent, nothing logged as a failure. */
             return new(false, "skipped", null, $"SMS for \"{SmsEvents.For(evt)}\" is switched off in Ayn.");
         }
         else result = await ProviderSmsAsync(p, a.SmsKey, Saudi(mobile), text, ct);
@@ -284,6 +299,7 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
                     "1061" => "the same message was sent to this number moments ago (duplicate)",
                     "1064" => "the free OTP setting does not allow this message",
                     "1120" => "the mobile number is not valid",
+                    "M0037" => "this server's IP address is not registered with Msegat (Msegat → Account settings → API → add the server's static IP)",
                     "1140" => "the message is too long",
                     _ => "unknown answer",
                 };

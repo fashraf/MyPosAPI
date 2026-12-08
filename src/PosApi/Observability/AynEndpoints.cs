@@ -95,6 +95,14 @@ public static class AynEndpoints
         g.MapGet("/clients/{id:long}/logo", ClientLogoAsync);
         g.MapGet("/checkup", CheckupAsync);
         g.MapGet("/messages", NotificationLogAsync);
+        /* Ayn → Settings → Client notifications: one choice for every client of which actions send an SMS. */
+        g.MapGet("/settings/notifications", async (PosApi.Features.Notifications.MessagingStore m, CancellationToken ct) =>
+            Results.Ok(new { smsEvents = await m.PlatformSmsEventsAsync(ct), all = PosApi.Features.Notifications.SmsEvents.All, defaults = PosApi.Features.Notifications.SmsEvents.Defaults }));
+        g.MapPut("/settings/notifications", async (SmsEventsBody b, PosApi.Features.Notifications.MessagingStore m, ICurrentUser u, CancellationToken ct) =>
+        {
+            await m.SavePlatformSmsEventsAsync(b.SmsEvents ?? [], u.Username, ct);
+            return Results.Ok(new { smsEvents = await m.PlatformSmsEventsAsync(ct) });
+        });
         /* Emails and SMS sent for the platform itself (sign-up codes, welcome, reports, tests). */
         g.MapGet("/messages/platform", async (ControlStore control, string? status, string? channel, int? days, CancellationToken ct) =>
         {
@@ -1463,3 +1471,5 @@ public static class AynEndpoints
         return Results.Ok(new { groups });
     }
 }
+
+public sealed record SmsEventsBody(string[]? SmsEvents);
