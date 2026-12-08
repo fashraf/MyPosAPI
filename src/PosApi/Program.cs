@@ -573,6 +573,7 @@ try
     PosApi.Observability.ObservabilityEndpoints.MapObservabilityEndpoints(app);
     PosApi.Observability.AynEndpoints.MapAynEndpoints(app);
     PosApi.Features.Reports.ReportEndpoints.MapReportEndpoints(app);
+    PosApi.Features.Settings.PlatformSettings.MapPlatformSettings(app);
     app.MapCustomerEndpoints();
     app.MapFinanceEndpoints();
     app.MapReferenceEndpoints();
