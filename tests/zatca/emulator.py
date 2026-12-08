@@ -7,7 +7,8 @@ real servers. Point the API at it with  Zatca__EmulatorUrl=http://127.0.0.1:5390
   - /{env}/compliance/invoices      checks a sample document
   - /{env}/production/csids         issues the production certificate (same key)
   - /{env}/invoices/reporting/single, /clearance/single
-  - POST /_mode {"mode": "ok" | "down" | "busy" | "reject"}  simulates ZATCA problems
+  - POST /_mode {"mode": "ok" | "down" | "busy" | "reject" | "closed"}  simulates ZATCA problems
+    ("closed": the compliance check answers 401, as real ZATCA does once a device is live in production)
   - GET  /_stats                     what it received
 
 When ZATCA_SDK_RUN points at a script that runs ZATCA's SDK validator (fatoora -validate), every document is judged
@@ -133,6 +134,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(401, {"message": "Unauthorized"})
         xml = base64.b64decode(body.get("invoice", "")).decode("utf-8")
         status, errors, warnings = validate(xml)
+        if mode == "closed" and path.endswith("/compliance/invoices"):
+            return self.reply(401, {})
         if mode == "reject" and "/invoices/" in path:
             status, errors = "ERROR", [{"type": "ERROR", "code": "BR-KSA-EMU", "category": "KSA", "message": "Rejected on purpose by the emulator", "status": "ERROR"}]
         # Hash chain per device (production only): PIH must be the hash of the previous document reported.

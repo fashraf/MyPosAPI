@@ -128,7 +128,11 @@ public sealed class ZatcaClient(IDb db, IConfiguration config, ILogger<ZatcaClie
                 "production" => ("Production certificate received. The branch is live.", "تم استلام شهادة الإنتاج. الفرع متصل."),
                 _ => warn ? ("Passed, with warnings.", "نجح مع تحذيرات.") : ("Passed.", "نجح."),
             };
-            if (warn && warnings.Count > 0) { en += " " + warnings[0]; ar += " " + warnings[0]; }
+            if (warn && warnings.Count > 0)
+            {
+                var (wen, war) = Explain(warnings[0]);
+                en += " " + wen; ar += " " + war;
+            }
             /* Compliance checks answer 200 with an ERROR status when the document fails. */
             var vs = body?["validationResults"]?["status"]?.ToString();
             if (vs == "ERROR" || (action == "check" && errors.Count > 0))
@@ -183,6 +187,17 @@ public sealed class ZatcaClient(IDb db, IConfiguration config, ILogger<ZatcaClie
                     : $"رفضت هيئة الزكاة الطلب: {first}",
             },
         };
+    }
+
+    /// <summary>ZATCA's most common warnings in plain words, with what to change; the rule's own text otherwise.</summary>
+    public static (string En, string Ar) Explain(string message)
+    {
+        if (message.Contains("BR-KSA-F-13", StringComparison.Ordinal))
+            return ("[BR-KSA-F-13] The CR number in ZATCA setup looks like a placeholder (e.g. 1234567890). Enter the real CR in ZATCA setup → Business details; no reconnection is needed. The invoice was still accepted.",
+                "[BR-KSA-F-13] رقم السجل التجاري في إعداد زاتكا يبدو تجريبيًا (مثل 1234567890). أدخل الرقم الحقيقي في إعداد زاتكا ← بيانات المنشأة؛ لا حاجة لإعادة الربط. قُبلت الفاتورة رغم ذلك.");
+        if (message.Contains("BR-KSA-F-12", StringComparison.Ordinal))
+            return ("[BR-KSA-F-12] The CR number has a space in it. Remove it in ZATCA setup → Business details.", "[BR-KSA-F-12] في رقم السجل مسافة. احذفها في إعداد زاتكا ← بيانات المنشأة.");
+        return (message, message);
     }
 
     private static List<string> Messages(JsonNode? body, string key) =>

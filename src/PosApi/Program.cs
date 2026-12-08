@@ -237,6 +237,7 @@ try
     builder.Services.AddSingleton<PosApi.Tenancy.ControlStore>();
     builder.Services.AddSingleton<PosApi.Tenancy.AccountLocator>();
     builder.Services.AddHostedService<PosApi.Tenancy.DatabaseLockdown>();
+    builder.Services.AddHostedService<PosApi.Tenancy.WarmKeeper>();   // first sign-in and the page after a quiet spell stay fast
     builder.Services.AddSingleton<PosApi.Tenancy.ClientMetrics>();
     builder.Services.AddSingleton<PosApi.Observability.ErrorLog>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PosApi.Observability.ErrorLog>());
@@ -245,6 +246,9 @@ try
     builder.Services.AddSingleton<PosApi.Features.Zatca.ZatcaClient>();
     builder.Services.AddSingleton<PosApi.Features.Zatca.ZatcaService>();
     builder.Services.AddHostedService<PosApi.Features.Zatca.ZatcaWorker>();   // sends and retries ZATCA documents for every client
+    builder.Services.AddScoped<PosApi.Features.Reports.PlatformReport>();
+    builder.Services.AddScoped<PosApi.Features.Reports.ReportRunner>();
+    builder.Services.AddHostedService<PosApi.Features.Reports.ReportScheduler>();   // Ayn's scheduled platform report emails
     builder.Services.AddSingleton<PosApi.Features.OrderLight.OrderFeed>();   // new orders in memory, for the order light
     builder.Services.AddScoped<ILanguageContext, LanguageContext>();
 
@@ -568,6 +572,7 @@ try
     PosApi.Features.SuperAdmin.ConsoleEndpoints.MapConsoleEndpoints(app);
     PosApi.Observability.ObservabilityEndpoints.MapObservabilityEndpoints(app);
     PosApi.Observability.AynEndpoints.MapAynEndpoints(app);
+    PosApi.Features.Reports.ReportEndpoints.MapReportEndpoints(app);
     app.MapCustomerEndpoints();
     app.MapFinanceEndpoints();
     app.MapReferenceEndpoints();

@@ -95,6 +95,22 @@ public static class AynEndpoints
         g.MapGet("/clients/{id:long}/logo", ClientLogoAsync);
         g.MapGet("/checkup", CheckupAsync);
         g.MapGet("/messages", NotificationLogAsync);
+        /* Emails and SMS sent for the platform itself (sign-up codes, welcome, reports, tests). */
+        g.MapGet("/messages/platform", async (ControlStore control, string? status, string? channel, int? days, CancellationToken ct) =>
+        {
+            await using var c = await control.OpenAsync(ct);
+            var q = control.Query(c).Query("control.message_log").Where("created_at_utc", ">=", DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 7, 1, 90)))
+                .OrderByDesc("message_id").Limit(500);
+            if (!string.IsNullOrWhiteSpace(status)) q = q.Where("status", status);
+            if (!string.IsNullOrWhiteSpace(channel)) q = q.Where("channel", channel);
+            var rows = (await q.GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().Select(r => new
+            {
+                id = Convert.ToInt64(r["message_id"], System.Globalization.CultureInfo.InvariantCulture), channel = r["channel"], @event = r["event"], to = r["recipient"],
+                subject = r["subject"], status = r["status"], provider = r["provider"], error = r["error"], reference = r["reference"],
+                ms = r["duration_ms"], at = r["created_at_utc"] is DateTime d ? DateTime.SpecifyKind(d, DateTimeKind.Utc) : (DateTime?)null,
+            }).ToList();
+            return Results.Ok(new { items = rows });
+        });
         g.MapGet("/messaging/default", async (PosApi.Features.Notifications.MessagingStore m, CancellationToken ct) => Results.Ok(await m.GetAsync(0, ct) ?? new PosApi.Features.Notifications.MessagingProfile { UseDefault = false }));
         g.MapPut("/messaging/default", (PosApi.Features.Notifications.MessagingProfile body, PosApi.Features.Notifications.MessagingStore m, ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct) => SaveMessagingAsync(0, body, m, control, user, http, ct));
         g.MapPost("/messaging/default/test", (PosApi.Features.Notifications.TestBody body, HttpContext http, CancellationToken ct) => MessagingTestAsync(null, body, http, ct));

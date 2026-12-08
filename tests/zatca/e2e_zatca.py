@@ -96,6 +96,9 @@ def main():
     # Profile: wrong VAT rejected with a field message, then saved.
     s, r = call("PUT", "/api/zatca/profile", {"profile": {"sellerNameAr": "النور للقهوة", "sellerNameEn": "Al Noor Coffee", "vatNumber": "12345", "crNumber": "1010010000", "industry": "Restaurant"}}, token=token)
     check("bad VAT number refused with a field message", s == 422 and "vatNumber" in (r.get("fieldErrors") or {}), (s, r))
+    # BR-KSA-F-13: a placeholder CR (12345678 inside it) is accepted by ZATCA only with a warning on every invoice.
+    s, r = call("PUT", "/api/zatca/profile", {"profile": {"sellerNameAr": "النور للقهوة", "sellerNameEn": "Al Noor Coffee", "vatNumber": "399999999900003", "crNumber": "1012345678", "industry": "Restaurant"}}, token=token)
+    check("placeholder CR (BR-KSA-F-13) refused before it reaches ZATCA", s == 422 and "crNumber" in (r.get("fieldErrors") or {}), (s, r))
     s, ov = call("PUT", "/api/zatca/profile", {"profile": {"sellerNameAr": "النور للقهوة المختصة", "sellerNameEn": "Al Noor Specialty Coffee", "vatNumber": "399999999900003",
                                                           "crNumber": "1010010000", "industry": "Restaurant"}, "optedOut": False}, token=token)
     check("profile saved", s == 200 and ov.get("profileSaved"), (s, ov))
@@ -130,6 +133,13 @@ def main():
 
     s, r = call("POST", f"/api/zatca/units/{b1}/test", {}, token=token)
     check("test invoice: local checks and ZATCA check pass", s == 200 and r.get("ok"), r)
+    # Live in production, ZATCA closes its compliance check (401). That is normal, not "certificate not accepted".
+    call("POST", "/_mode", {"mode": "closed"}, base=EMU)
+    s, r = call("POST", f"/api/zatca/units/{b1}/test", {}, token=token)
+    call("POST", "/_mode", {"mode": "ok"}, base=EMU)
+    said = json.dumps(r, ensure_ascii=False)
+    check("test on a live branch after ZATCA closes its test service: explained, not a failure",
+          s == 200 and r.get("ok") and "not accept" not in said.lower(), (s, said[:300]))
 
     # Sales need an open business day and a real item.
     for b in (b1, b2):

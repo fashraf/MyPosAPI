@@ -82,9 +82,17 @@ public sealed class ZatcaService(IDb db, IConfiguration config, ZatcaClient clie
             e["sellerNameAr"] = ("Enter the business name exactly as registered with ZATCA.", "أدخل اسم المنشأة كما هو مسجل لدى هيئة الزكاة.");
         if (!ZatcaMapper.IsVatNumber(p.VatNumber)) e["vatNumber"] = ("15 digits, starting and ending with 3 (from your VAT certificate).", "15 رقمًا تبدأ وتنتهي بالرقم 3 (من شهادة التسجيل الضريبي).");
         if (!System.Text.RegularExpressions.Regex.IsMatch(p.CrNumber ?? "", @"^\d{10}$")) e["crNumber"] = ("10 digits (commercial registration).", "10 أرقام (السجل التجاري).");
+        else if (LooksLikePlaceholder(p.CrNumber!))
+            e["crNumber"] = ("This looks like a placeholder (e.g. 1234567890 or 1111111111). ZATCA flags it on every invoice (BR-KSA-F-13): enter the real CR number.",
+                "يبدو رقمًا تجريبيًا (مثل 1234567890 أو 1111111111). تنبّه عليه هيئة الزكاة في كل فاتورة (BR-KSA-F-13): أدخل رقم السجل الحقيقي.");
         if (string.IsNullOrWhiteSpace(p.Industry)) e["industry"] = ("Enter your business activity, e.g. Restaurant.", "أدخل نشاط المنشأة، مثل مطعم.");
         return e;
     }
+
+    /// <summary>ZATCA's BR-KSA-F-13: a numeric seller/buyer ID holding a run of 8 ascending, descending or repeated digits.</summary>
+    public static bool LooksLikePlaceholder(string id) =>
+        System.Text.RegularExpressions.Regex.IsMatch(id.Trim(), @"^\d+$")
+        && System.Text.RegularExpressions.Regex.IsMatch(id.Trim(), @"01234567|12345678|23456789|76543210|87654321|98765432|(\d)\1{7}");
 
     public static Dictionary<string, (string En, string Ar)> ValidateUnit(ZUnitDetails d)
     {
@@ -304,7 +312,26 @@ public sealed class ZatcaService(IDb db, IConfiguration config, ZatcaClient clie
         results.AddRange(check.Select(c => new StepResult("local", c.Ok, c.En, c.Ar)));
         if (check.Any(c => !c.Ok)) return results;
 
+        var live = (string)row["step"]! == "live";
+        if (live && row["cert_expires_at_utc"] is DateTime until)
+            results.Add(new("local", until > DateTime.UtcNow, $"Production certificate valid until {until:dd MMM yyyy}.", $"شهادة الإنتاج سارية حتى {until:yyyy-MM-dd}."));
         var answer = await client.ComplianceCheckAsync(env, (compliance["binarySecurityToken"]!.ToString(), compliance["secret"]!.ToString()), s, doc.Uuid, log, ct);
+        if (live && answer.Http is 401 or 403)
+        {
+            /* Once a branch has its production certificate, ZATCA no longer answers test calls made with the compliance
+               certificate (that is how ZATCA works, not a fault). The branch's real invoices are the proof. */
+            var last = (await q.Query("sales.zatca_document").Where("branch_id", branchId).WhereIn("status", new[] { "reported", "cleared", "warning" })
+                .OrderByDesc("answered_at_utc").Select("doc_no", "answered_at_utc").Limit(1).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+            results.Add(new("zatca", true,
+                last is null
+                    ? "ZATCA's test service is closed for this branch now that it is live (normal). Make a sale: it is reported to ZATCA within a minute and shows in ZATCA Detail."
+                    : $"ZATCA's test service is closed for this branch now that it is live (normal). Its last real invoice, {last["doc_no"]}, was accepted by ZATCA.",
+                last is null
+                    ? "خدمة الاختبار لدى هيئة الزكاة مغلقة لهذا الفرع بعد ربطه بالإنتاج (أمر طبيعي). أتمّ عملية بيع: تُبلغ خلال دقيقة وتظهر في تفاصيل زاتكا."
+                    : $"خدمة الاختبار لدى هيئة الزكاة مغلقة لهذا الفرع بعد ربطه بالإنتاج (أمر طبيعي). آخر فاتورة حقيقية {last["doc_no"]} قبلتها الهيئة.",
+                answer.LogId));
+            return results;
+        }
         results.Add(new("zatca", answer.Ok, answer.Ok ? $"ZATCA checked the test invoice: {answer.MessageEn}" : answer.MessageEn,
             answer.Ok ? $"فحصت هيئة الزكاة فاتورة الاختبار: {answer.MessageAr}" : answer.MessageAr, answer.LogId));
         _ = certText;

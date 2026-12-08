@@ -187,6 +187,12 @@ public static class AuthEndpoints
         var (subject, html) = PosApi.Features.Notifications.EmailTemplates.SignUp(request.Business.NameEn.Trim(), ownerFull.Length > 0 ? ownerFull : request.Business.NameEn.Trim(), code, Math.Max(1, o.OtpValidMinutes), expires, trialDays, request.Business.BusinessType);
         var sent = await notifier.EmailAsync("signup", email, subject, html, requestId, ct);
         logger.LogInformation("Sign-up code for {Email} ({Origin}): {Status}.", email, origin, sent.Status);
+        /* The same activation code by SMS to the owner's mobile, when Ayn → Messaging has "Sign-up code" on. */
+        if (!string.IsNullOrWhiteSpace(mobile))
+        {
+            var sms = await notifier.SmsAsync("signup", mobile, $"{request.Business.NameEn.Trim()}: {code} is your activation code. Valid {Math.Max(1, o.OtpValidMinutes)} min. / رمز التفعيل: {code}", requestId, ct);
+            logger.LogInformation("Sign-up SMS for {RequestId}: {Status}.", requestId, sms.Status);
+        }
         return Results.Ok(new
         {
             challengeId = requestId, expiresAtUtc = expires, devMode = false, sentTo = Mask(email),
@@ -305,6 +311,10 @@ public static class AuthEndpoints
         await using (var c = await control.OpenAsync(ct))
             await control.Query(c).Query("control.signup_request").Where("request_id", requestId).UpdateAsync(new Dictionary<string, object?> { ["tenant_id"] = tenant.Id }, cancellationToken: ct);
         logger.LogInformation("Sign-up {RequestId}: client {Slug} created for {Email} ({Origin}).", requestId, tenant.Slug, email, origin);
+        /* "Your account is active" by SMS, only when Ayn → Messaging has "Welcome" on (off by default to save SMS). */
+        if (!string.IsNullOrWhiteSpace(mobile))
+            PosApi.Features.Notifications.Notifier.InBackground(http.RequestServices, n =>
+                n.SmsAsync("welcome", mobile!, "Your account is active. Welcome! / تم تفعيل حسابك. أهلًا بك!", requestId, CancellationToken.None));
         return Results.Ok(session);
     }
 
