@@ -210,6 +210,11 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         SendResult result;
         if (p is null || !p.SmsEnabled || string.IsNullOrWhiteSpace(p.SmsProvider) || a!.SmsKey is null)
             result = new(false, "skipped", null, p is null ? "No SMS account is set up in Ayn for this client (or as the default)." : "SMS is switched off or not fully set up for this client in Ayn.");
+        else if (!SmsEvents.Allowed(p, evt))
+        {
+            /* Switched off for this action in Ayn → Messaging: nothing is spent, and nothing is logged as a failure. */
+            return new(false, "skipped", null, $"SMS for \"{SmsEvents.For(evt)}\" is switched off in Ayn.");
+        }
         else result = await ProviderSmsAsync(p, a.SmsKey, Saudi(mobile), text, ct);
         await LogAsync("sms", evt, mobile, Trim(text, 300), result, reference, p?.SmsProvider, (int)watch.ElapsedMilliseconds, ct);
         return result;
@@ -232,22 +237,69 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
                     { Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["AppSid"] = key, ["SenderID"] = p.SmsSender ?? "", ["Body"] = text, ["Recipient"] = mobile }) };
                     break;
                 case "msegat":
-                    req = new(HttpMethod.Post, "https://www.msegat.com/gw/sendsms.php")
-                    { Content = JsonContent.Create(new { userName = p.SmsUser, numbers = mobile, userSender = p.SmsSender, apiKey = key, msg = text }) };
+                    req = new(HttpMethod.Post, Environment.GetEnvironmentVariable("SMS_MSEGAT_URL") ?? "https://www.msegat.com/gw/sendsms.php")
+                    { Content = JsonContent.Create(new { userName = p.SmsUser, numbers = mobile, userSender = p.SmsSender, apiKey = key, msg = text, msgEncoding = "UTF8" }) };
                     break;
                 default:
                     return new(false, "failed", null, $"Unknown SMS provider '{p.SmsProvider}'.");
             }
             using (req)
             {
+                /* Sent with a Content-Length: JsonContent streams chunked by default, and some PHP gateways read an
+                   empty body from a chunked request — then they answer "missing fields" with HTTP 200. */
+                if (req.Content is not null) await req.Content.LoadIntoBufferAsync();
                 using var res = await client.SendAsync(req, ct);
                 var body = await res.Content.ReadAsStringAsync(ct);
-                return res.IsSuccessStatusCode
-                    ? new(true, "sent", Trim(body, 120), null)
-                    : new(false, "failed", null, $"{p.SmsProvider} refused it ({(int)res.StatusCode}): {Trim(body, 600)}");
+                if (!res.IsSuccessStatusCode)
+                    return new(false, "failed", null, $"{p.SmsProvider} refused it ({(int)res.StatusCode}): {Trim(body, 600)}");
+                /* HTTP 200 is not "sent": these gateways answer 200 and put the real result in the body. */
+                var (ok, why) = SmsAnswer(p.SmsProvider!, body);
+                return ok ? new(true, "sent", Trim(body, 120), null) : new(false, "failed", null, $"{p.SmsProvider} did not send it: {why}");
             }
         }
         catch (Exception ex) { return new(false, "failed", null, $"Could not reach {p.SmsProvider}: {ex.Message}"); }
+    }
+
+    /// <summary>Reads a gateway's answer: was the message accepted, and if not, why in plain words.</summary>
+    public static (bool Ok, string Why) SmsAnswer(string provider, string body)
+    {
+        System.Text.Json.Nodes.JsonNode? j = null;
+        try { j = System.Text.Json.Nodes.JsonNode.Parse(body); } catch (System.Text.Json.JsonException) { }
+        switch (provider)
+        {
+            case "msegat":
+            {
+                var code = j?["code"]?.ToString() ?? body.Trim();
+                var message = j?["message"]?.ToString() ?? "";
+                if (code is "1" or "M0000") return (true, "");
+                var why = code switch
+                {
+                    "M0001" or "1010" => "a required field is missing (user name, sender, numbers or message)",
+                    "M0002" or "1020" => "the user name or API key is wrong (Msegat → Account settings → API key; the user name is the Msegat login, not the sender)",
+                    "M0022" => "the sender name has reached its limit",
+                    "M0023" or "M0033" => "the sender name is not active yet (Msegat must approve it first)",
+                    "M0024" or "M0029" or "1110" => "the sender name is not registered on this Msegat account",
+                    "1050" => "the message is empty",
+                    "1060" or "M0003" => "the Msegat balance is not enough",
+                    "1061" => "the same message was sent to this number moments ago (duplicate)",
+                    "1064" => "the free OTP setting does not allow this message",
+                    "1120" => "the mobile number is not valid",
+                    "1140" => "the message is too long",
+                    _ => "unknown answer",
+                };
+                return (false, $"{why} (code {code}{(message.Length > 0 ? $": {message}" : "")})");
+            }
+            case "unifonic":
+                return j?["success"]?.ToString().ToLowerInvariant() == "true"
+                    ? (true, "") : (false, $"{j?["message"]?.ToString() ?? body} (code {j?["errorCode"]})");
+            case "taqnyat":
+            {
+                var status = j?["statusCode"]?.ToString();
+                return status is "200" or "201" || j?["messageId"] is not null ? (true, "") : (false, Trim(body, 300) ?? "no answer");
+            }
+            default:
+                return (true, "");
+        }
     }
 
     /// <summary>05xxxxxxxx → 9665xxxxxxxx (the format Saudi SMS gateways expect).</summary>
@@ -277,6 +329,26 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
                 ["provider"] = Trim(provider, 30), ["provider_id"] = Trim(r.ProviderId, 120), ["error"] = Trim(r.Error, 2000),
                 ["reference"] = Trim(reference, 100), ["created_at_utc"] = DateTime.UtcNow, ["duration_ms"] = ms,
             }, cancellationToken: ct);
+        }
+        catch (InvalidOperationException) when (TenantContext.Current is null)
+        {
+            /* Sent for the platform, not a client (sign-up code, welcome, Ayn tests, the platform report): no client
+               database to log in, so it goes to the control database's message log (Ayn and the health check read it). */
+            try
+            {
+                var control = services.GetService<ControlStore>();
+                if (control is not null)
+                {
+                    await using var c = await control.OpenAsync(ct);
+                    await control.Query(c).Query("control.message_log").InsertAsync(new Dictionary<string, object?>
+                    {
+                        ["channel"] = channel, ["event"] = Trim(evt, 40), ["recipient"] = Trim(to, 200), ["subject"] = Trim(subject, 300), ["status"] = r.Status,
+                        ["provider"] = Trim(provider, 30), ["error"] = Trim(r.Error, 2000), ["reference"] = Trim(reference, 100),
+                        ["duration_ms"] = ms, ["created_at_utc"] = DateTime.UtcNow,
+                    }, cancellationToken: ct);
+                }
+            }
+            catch (Exception ex) { logger.LogWarning(ex, "Could not write the platform message log"); }
         }
         catch (Exception ex)
         {

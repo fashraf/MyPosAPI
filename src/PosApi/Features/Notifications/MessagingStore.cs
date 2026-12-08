@@ -24,8 +24,33 @@ public sealed record MessagingProfile
     public string? SmsUser { get; init; }
     public string? SmsKey { get; init; }
     public bool SmsKeySet { get; init; }
+    /// <summary>Which actions send an SMS. Null = the defaults (sign-up code, sign-in code, forgot password); empty = none.</summary>
+    public string[]? SmsEvents { get; init; }
     public DateTime? UpdatedAt { get; init; }
     public string? UpdatedBy { get; init; }
+}
+
+/// <summary>The actions that can send an SMS, chosen in Ayn so SMS are spent only where they matter.</summary>
+public static class SmsEvents
+{
+    public const string SignupCode = "signup_code", Welcome = "welcome", LoginOtp = "login_otp", ForgotPassword = "forgot_password",
+        NewOrder = "new_order", OrderEvents = "order_events";
+    public static readonly string[] All = [SignupCode, Welcome, LoginOtp, ForgotPassword, NewOrder, OrderEvents];
+    public static readonly string[] Defaults = [SignupCode, LoginOtp, ForgotPassword];
+
+    /// <summary>The setting an SMS of a given log event falls under.</summary>
+    public static string For(string evt) => evt switch
+    {
+        "signup" => SignupCode, "welcome" => Welcome, "otp" => LoginOtp, "forgot_password" => ForgotPassword,
+        "new_order" => NewOrder, _ when evt.StartsWith("order_", StringComparison.Ordinal) => OrderEvents, _ => evt,
+    };
+
+    public static bool Allowed(MessagingProfile p, string evt)
+    {
+        if (evt == "test") return true;
+        var on = p.SmsEvents ?? Defaults;
+        return on.Contains(For(evt));
+    }
 }
 
 /// <summary>The account actually used to send, with secrets decrypted. Server-side only.</summary>
@@ -71,6 +96,7 @@ public sealed class MessagingStore(ControlStore control)
             ["from_email"] = Clean(p.FromEmail), ["from_name"] = Clean(p.FromName), ["reply_to"] = Clean(p.ReplyTo),
             ["sms_enabled"] = p.SmsEnabled, ["sms_provider"] = Clean(p.SmsProvider), ["sms_sender"] = Clean(p.SmsSender),
             ["sms_user"] = Clean(p.SmsUser), ["sms_key_enc"] = Keep(p.SmsKey, "sms_key_enc"),
+            ["sms_events"] = p.SmsEvents is null ? old?["sms_events"] as string : (p.SmsEvents.Where(PosApi.Features.Notifications.SmsEvents.All.Contains).Distinct().ToArray() is { Length: > 0 } picked ? string.Join(',', picked) : "none"),
             ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = who,
         };
         await using var c = await control.OpenAsync(ct);
@@ -98,6 +124,7 @@ public sealed class MessagingStore(ControlStore control)
         FromEmail = r["from_email"] as string, FromName = r["from_name"] as string, ReplyTo = r["reply_to"] as string,
         SmsEnabled = (bool)r["sms_enabled"]!, SmsProvider = r["sms_provider"] as string, SmsSender = r["sms_sender"] as string,
         SmsUser = r["sms_user"] as string, SmsKeySet = r["sms_key_enc"] is string k && k.Length > 0,
+        SmsEvents = r.TryGetValue("sms_events", out var ev) && ev is string evs && evs.Length > 0 ? (evs == "none" ? [] : evs.Split(',', StringSplitOptions.RemoveEmptyEntries)) : null,
         UpdatedAt = r["updated_at_utc"] is DateTime d ? DateTime.SpecifyKind(d, DateTimeKind.Utc) : null, UpdatedBy = r["updated_by"] as string,
     };
 
