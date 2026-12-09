@@ -28,7 +28,7 @@ public static class KitchenTicketEndpoints
         });
 
         /* Create or update one ticket with the whole ticket the device holds. */
-        g.MapPut("/{invoiceNo:long}", async (long invoiceNo, JsonObject body, IDb db, HttpContext http, CancellationToken ct) =>
+        g.MapPut("/{invoiceNo:long}", async (long invoiceNo, JsonObject body, IDb db, INumberSeries numbers, HttpContext http, CancellationToken ct) =>
         {
             var status = TenantSeeder.S(body, "status") ?? "open";
             var justCompleted = false;
@@ -48,6 +48,9 @@ public static class KitchenTicketEndpoints
                     await q.Query("sales.kitchen_ticket").Where("invoice_no", invoiceNo).UpdateAsync(row, tx);
                 else
                 {
+                    /* Menu deletion takes the same lock before it checks for open orders, so a new order and a deletion
+                       never pass each other. */
+                    await numbers.NextAsync(conn, tx, "menu_guard");
                     row["invoice_no"] = invoiceNo; row["created_at_utc"] = now;
                     await q.Query("sales.kitchen_ticket").InsertAsync(row, tx);
                 }

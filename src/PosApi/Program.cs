@@ -249,6 +249,7 @@ try
     builder.Services.AddScoped<PosApi.Features.Reports.PlatformReport>();
     builder.Services.AddScoped<PosApi.Features.Reports.ReportRunner>();
     builder.Services.AddHostedService<PosApi.Features.Reports.ReportScheduler>();   // Ayn's scheduled platform report emails
+    builder.Services.AddHostedService<PosApi.Features.MenuAi.MenuWorker>();   // reads uploaded menu files with Claude, in the background
     builder.Services.AddSingleton<PosApi.Features.OrderLight.OrderFeed>();   // new orders in memory, for the order light
     builder.Services.AddScoped<ILanguageContext, LanguageContext>();
 
@@ -575,6 +576,8 @@ try
     PosApi.Features.Reports.ReportEndpoints.MapReportEndpoints(app);
     PosApi.Features.Settings.PlatformSettings.MapPlatformSettings(app);
     PosApi.Features.Catalog.MenuImport.MapMenuImport(app);
+    PosApi.Features.MenuAi.MenuImportEndpoints.MapMenuAiImport(app);
+    PosApi.Features.MenuAi.AynMenuEndpoints.MapAynMenuImport(app);
     app.MapCustomerEndpoints();
     app.MapFinanceEndpoints();
     app.MapReferenceEndpoints();
