@@ -574,6 +574,7 @@ try
     PosApi.Observability.AynEndpoints.MapAynEndpoints(app);
     PosApi.Features.Reports.ReportEndpoints.MapReportEndpoints(app);
     PosApi.Features.Settings.PlatformSettings.MapPlatformSettings(app);
+    PosApi.Features.Catalog.MenuImport.MapMenuImport(app);
     app.MapCustomerEndpoints();
     app.MapFinanceEndpoints();
     app.MapReferenceEndpoints();
