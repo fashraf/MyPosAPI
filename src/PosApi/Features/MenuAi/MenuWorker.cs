@@ -26,14 +26,51 @@ public sealed class MenuWorker(IServiceProvider services, ILogger<MenuWorker> lo
         var control = services.GetRequiredService<ControlStore>();
         if (!control.Options.IsMulti) return;
         await Task.Delay(TimeSpan.FromSeconds(5), stop);
+        var nextPurge = DateTime.UtcNow.AddMinutes(1);
         while (!stop.IsCancellationRequested)
         {
+            if (DateTime.UtcNow >= nextPurge)
+            {
+                nextPurge = DateTime.UtcNow.AddHours(6);
+                try { await PurgeAsync(control, stop); } catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "Menu worker: old files could not be deleted."); }
+            }
             var worked = false;
             try { worked = await OneAsync(control, stop); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
             catch (Exception ex) { log.LogWarning(ex, "Menu worker: a job could not be run."); }
             if (!worked) await Wake.WaitAsync(TimeSpan.FromSeconds(3), stop).ContinueWith(_ => { }, CancellationToken.None);
         }
+    }
+
+    /// <summary>Deletes uploaded files past the retention period (Ayn setting). The upload log and AI output stay.</summary>
+    public async Task<int> PurgeAsync(ControlStore control, CancellationToken ct)
+    {
+        var cfg = await AiMenuSettings.ConfigAsync(control, ct);
+        var before = DateTime.UtcNow.AddDays(-cfg.RetentionDays);
+        var total = 0;
+        foreach (var tenant in (await control.AllAsync(ct)).Where(t => t.Status is not ("deleted" or "provisioning")))
+        {
+            TenantContext.Current = tenant;
+            try
+            {
+                using var scope = services.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<IDb>();
+                await using var c = await db.OpenAsync(ct);
+                var q = db.Query(c);
+                var old = (await q.Query("core.menu_upload").Where("uploaded_at_utc", "<", before).Where("file_deleted", false)
+                    .Select("upload_id").GetAsync<long>(cancellationToken: ct)).ToList();
+                foreach (var chunk in old.Chunk(200))
+                {
+                    await q.Query("core.menu_upload_file").WhereIn("upload_id", chunk).DeleteAsync(cancellationToken: ct);
+                    await q.Query("core.menu_upload").WhereIn("upload_id", chunk).UpdateAsync(new Dictionary<string, object?> { ["file_deleted"] = true }, cancellationToken: ct);
+                }
+                total += old.Count;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "Menu file purge skipped for {Slug}.", tenant.Slug); }
+            finally { TenantContext.Current = null; }
+        }
+        if (total > 0) log.LogInformation("Menu worker: deleted {Count} uploaded file(s) older than {Days} days.", total, cfg.RetentionDays);
+        return total;
     }
 
     /// <summary>Takes one due job and runs it. Returns false when there was nothing to do.</summary>
