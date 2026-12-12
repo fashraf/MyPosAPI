@@ -249,7 +249,10 @@ try
     builder.Services.AddScoped<PosApi.Features.Reports.PlatformReport>();
     builder.Services.AddScoped<PosApi.Features.Reports.ReportRunner>();
     builder.Services.AddHostedService<PosApi.Features.Reports.ReportScheduler>();   // Ayn's scheduled platform report emails
-    builder.Services.AddHostedService<PosApi.Features.MenuAi.MenuWorker>();   // reads uploaded menu files with Claude, in the background
+    builder.Services.AddHostedService<PosApi.Features.MenuAi.MenuWorker>();
+    builder.Services.AddHostedService<PosApi.Features.Billing.BillingLaunch>();   // once: new plans, default reminders, existing clients
+    builder.Services.AddSingleton<PosApi.Features.Billing.ReminderWorker>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<PosApi.Features.Billing.ReminderWorker>());   // subscription reminders, hourly   // reads uploaded menu files with Claude, in the background
     builder.Services.AddSingleton<PosApi.Features.OrderLight.OrderFeed>();   // new orders in memory, for the order light
     builder.Services.AddScoped<ILanguageContext, LanguageContext>();
 
@@ -555,6 +558,7 @@ try
     app.UseAuthentication();
     app.UseMiddleware<PosApi.Tenancy.TenantTokenGuardMiddleware>();
     app.UseAuthorization();
+    app.UseMiddleware<PosApi.Features.Billing.PlanGateMiddleware>();   // plan, expiry and sales-cap checks on writes
 
     app.MapAuthEndpoints();
     app.MapCatalogEndpoints();
@@ -578,6 +582,8 @@ try
     PosApi.Features.Catalog.MenuImport.MapMenuImport(app);
     PosApi.Features.MenuAi.MenuImportEndpoints.MapMenuAiImport(app);
     PosApi.Features.MenuAi.AynMenuEndpoints.MapAynMenuImport(app);
+    PosApi.Features.Billing.BillingEndpoints.MapBillingEndpoints(app);
+    PosApi.Features.Billing.AynBillingEndpoints.MapAynBilling(app);
     app.MapCustomerEndpoints();
     app.MapFinanceEndpoints();
     app.MapReferenceEndpoints();
