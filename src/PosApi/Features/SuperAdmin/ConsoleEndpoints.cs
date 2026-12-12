@@ -570,6 +570,8 @@ public static class ConsoleEndpoints
         var cycle = S("cycle") is { Length: > 0 } cy ? cy : "monthly";
         var starts = DateTime.TryParse(S("startsOn"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var st) ? st : DateTime.UtcNow;
         var trialDays = await TrialDays(control, ct);
+        /* A trial is the trial plan (Management by default, Ayn → Billing) for its trial days; then Free. */
+        var trialPlan = (await PosApi.Features.Billing.Plans.ConfigAsync(control, ct)).TrialPlan;
         var ends = trial ? starts.AddDays(trialDays) : cycle == "annual" ? starts.AddYears(1) : starts.AddMonths(1);
         var methods = body["paymentMethods"] is JsonArray arr ? string.Join(",", arr.Select(x => x!.ToString())) : "Cash,Mada";
         await using (var c = await control.OpenAsync(ct))
@@ -577,7 +579,7 @@ public static class ConsoleEndpoints
             await control.Query(c).Query("control.tenant").Where("tenant_id", id).UpdateAsync(new Dictionary<string, object?>
             {
                 ["name_ar"] = S("companyNameAr") is { Length: > 0 } ar ? ar : name, ["business_type"] = S("businessType") is { Length: > 0 } bt ? bt : S("industry"),
-                ["city"] = S("city"), ["plan_code"] = trial ? "Trial" : plan, ["billing_cycle"] = cycle, ["is_trial"] = trial, ["trial_days"] = trial ? trialDays : null,
+                ["city"] = S("city"), ["plan_code"] = trial ? trialPlan : plan, ["billing_cycle"] = cycle, ["is_trial"] = trial, ["trial_days"] = trial ? trialDays : null,
                 ["subscription_starts"] = starts, ["subscription_ends"] = ends, ["mrr_h"] = trial ? 0 : await PlanPrice(control, plan, cycle, ct),
                 ["poc_username"] = S("adminUsername"), ["poc_role"] = "Owner", ["payment_methods"] = methods,
                 ["vat_rate"] = body["defaultVat"] is JsonValue vv && vv.TryGetValue<int>(out var vat) ? vat : 15,
@@ -910,12 +912,8 @@ public static class ConsoleEndpoints
 
     internal static Task<int> TrialDaysAsync(ControlStore control, CancellationToken ct) => TrialDays(control, ct);
 
-    private static async Task<int> TrialDays(ControlStore control, CancellationToken ct)
-    {
-        await using var c = await control.OpenAsync(ct);
-        var row = (await control.Query(c).Query("control.plan").Where("is_trial", true).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
-        return row?["trial_days"] is null ? 15 : Convert.ToInt32(row["trial_days"]);
-    }
+    /* Ayn → Billing → trial days (15 by default). */
+    private static async Task<int> TrialDays(ControlStore control, CancellationToken ct) => (await PosApi.Features.Billing.Plans.ConfigAsync(control, ct)).TrialDays;
 
     private static string Pretty(string kind) => string.IsNullOrEmpty(kind) ? kind : char.ToUpperInvariant(kind[0]) + kind[1..].Replace('_', ' ').Replace('.', ' ');
     private static long L(object? v) => v is null ? 0 : Convert.ToInt64(v, CultureInfo.InvariantCulture);

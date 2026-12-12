@@ -59,6 +59,10 @@ public static class SalesEndpoints
         if (paid < total) return Error(422, "insufficient_payment", "The amount paid is less than the total due.", "المبلغ المدفوع أقل من الإجمالي المستحق.");
         if (payments.Any(p => TenantSeeder.S(p, "method") == "credit") && TenantSeeder.S(sale, "customerId") is null)
             return Error(422, "customer_required", "A credit sale needs a customer on the invoice.", "البيع الآجل يحتاج إلى عميل على الفاتورة.");
+        /* Credit sales are a plan feature (Management); checked here because it depends on the payment in the body. */
+        if (payments.Any(p => TenantSeeder.S(p, "method") == "credit") && PosApi.Tenancy.TenantContext.Current is { } tn
+            && !(await PosApi.Features.Billing.Subscriptions.ForAsync(http.RequestServices.GetRequiredService<PosApi.Tenancy.ControlStore>(), tn.Id, ct)).Has("credit_sales"))
+            return Results.Json(new { code = "plan_required", feature = "credit_sales", message = "Credit sales are not in your plan. Upgrade to use them.", messageEn = "Credit sales are not in your plan. Upgrade to use them.", messageAr = "البيع الآجل غير متاح في خطتك. قم بالترقية لاستخدامه." }, statusCode: 402);
 
         var created = false;
         try

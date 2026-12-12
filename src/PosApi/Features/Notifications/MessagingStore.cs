@@ -34,15 +34,15 @@ public sealed record MessagingProfile
 public static class SmsEvents
 {
     public const string SignupCode = "signup_code", Welcome = "welcome", LoginOtp = "login_otp", ForgotPassword = "forgot_password",
-        NewOrder = "new_order", OrderEvents = "order_events";
-    public static readonly string[] All = [SignupCode, Welcome, LoginOtp, ForgotPassword, NewOrder, OrderEvents];
+        NewOrder = "new_order", OrderEvents = "order_events", SubscriptionReminders = "subscription_reminders";
+    public static readonly string[] All = [SignupCode, Welcome, LoginOtp, ForgotPassword, NewOrder, OrderEvents, SubscriptionReminders];
     public static readonly string[] Defaults = [SignupCode, LoginOtp, ForgotPassword];
 
     /// <summary>The setting an SMS of a given log event falls under.</summary>
     public static string For(string evt) => evt switch
     {
         "signup" => SignupCode, "welcome" => Welcome, "otp" => LoginOtp, "forgot_password" => ForgotPassword,
-        "new_order" => NewOrder, _ when evt.StartsWith("order_", StringComparison.Ordinal) => OrderEvents, _ => evt,
+        "new_order" => NewOrder, "subscription_reminder" => SubscriptionReminders, _ when evt.StartsWith("order_", StringComparison.Ordinal) => OrderEvents, _ => evt,
     };
 
     public static bool Allowed(string[] platform, string evt) => evt == "test" || platform.Contains(For(evt));
