@@ -82,7 +82,7 @@ function Get-ControlConnection($c) {
   "Host=localhost;Port=5432;Database=$($c.saas.controlDatabase);Username=$($c.dbUser);Password=$($c.dbPassword)"
 }
 
-# web.config for the site: SPA fallback + /api, /health, /cloudprnt forwarded to this environment's API.
+# web.config for the site: SPA fallback + /api, /health, /cloudprnt and the Apple Pay domain file forwarded to this environment's API.
 function Write-WebConfig($c, [string]$Folder) {
   # "httpsHost" in config\mypos.json (set by setup-https.ps1): http://<that host> is sent to https://. The IP address
   # (ESP32 order light, health checks) and the certificate check (/.well-known) keep working over http.
@@ -107,7 +107,7 @@ function Write-WebConfig($c, [string]$Folder) {
     <rewrite>
       <rules>
 $https        <rule name="api" stopProcessing="true">
-          <match url="^(api|health|cloudprnt)(/.*)?$" />
+          <match url="^(api|health|cloudprnt|\.well-known/apple-developer-merchantid-domain-association$)(/.*)?$" />
           <action type="Rewrite" url="http://127.0.0.1:$($c.apiPort)/{R:0}" />
         </rule>
         <rule name="spa" stopProcessing="true">

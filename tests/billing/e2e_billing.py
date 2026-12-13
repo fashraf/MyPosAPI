@@ -11,6 +11,7 @@ API = "http://127.0.0.1:5301"
 SK = "sk_test_" + uuid.uuid4().hex
 WH = "wh_" + uuid.uuid4().hex
 invoices = {}
+payments = {}
 class Fake(BaseHTTPRequestHandler):
     def _auth(self):
         return self.headers.get("Authorization") == "Basic " + base64.b64encode((SK + ":").encode()).decode()
@@ -25,7 +26,10 @@ class Fake(BaseHTTPRequestHandler):
         self._send(201, invoices[iid])
     def do_GET(self):
         if not self._auth(): return self._send(401, {"message": "Invalid authorization credentials"})
-        iid = self.path.rsplit("/", 1)[-1]
+        path = self.path.split("?")[0]
+        if path == "/v1/payments": return self._send(200, {"payments": list(payments.values())[:1], "meta": {}})
+        iid = path.rsplit("/", 1)[-1]
+        if path.startswith("/v1/payments/"): return self._send(200, payments[iid]) if iid in payments else self._send(404, {"type": "record_not_found", "message": "Object not found"})
         self._send(200, invoices[iid]) if iid in invoices else self._send(404, {"message": "not found"})
     def log_message(self, *a): pass
 threading.Thread(target=HTTPServer(("127.0.0.1", 5393), Fake).serve_forever, daemon=True).start()
@@ -54,7 +58,7 @@ ct = call("POST", "/api/auth/verify", {"challengeId": l["challengeId"], "code": 
 sql("MYPOS_CONTROL", "delete from control.coupon_use where tenant_id = 1; delete from control.coupon where code like 'QA%'; update control.billing_invoice set status = 'cancelled' where tenant_id = 1 and status = 'pending'; delete from control.reminder_log;")
 
 # ------------------------------------------------------------------ Ayn settings and plans
-s, r = call("PUT", "/api/sa/billing/settings", {"config": {"trialDays": 15, "graceHours": 24, "keepPriceDays": 7, "mode": "test", "publishableKey": "pk_test_abc", "returnBaseUrl": "https://pos.example.sa"}, "secretKey": SK, "webhookSecret": WH}, at)
+s, r = call("PUT", "/api/sa/billing/settings", {"config": {"trialDays": 15, "graceHours": 24, "keepPriceDays": 7, "mode": "test", "publishableKey": "pk_test_" + "a" * 24, "returnBaseUrl": "https://pos.example.sa", "checkoutMode": "invoice", "methods": ["creditcard"], "networks": ["mada", "visa"]}, "secretKey": SK, "webhookSecret": WH}, at)
 check("Ayn saves Moyasar keys; they are never sent back", s == 200 and r["secretSet"] and r["webhookSet"] and r["secretEnds"] == SK[-4:] and SK not in json.dumps(r) and WH not in json.dumps(r)
       and r["webhookUrl"].endswith("/api/sa/billing/moyasar/webhook"), r)
 s, r = call("PUT", "/api/sa/billing/settings", {"secretKey": "nope"}, at)
@@ -105,7 +109,7 @@ s, v = call("POST", f"/api/business/billing/invoices/{inv}/verify", {}, ct)
 check("paid: Basic monthly, about a month", v["status"] == "paid" and v["state"]["status"] == "active" and v["state"]["planCode"] == "Basic" and 28 <= v["state"]["daysLeft"] <= 32, v)
 check("price locked at 59.00 (before discounts)", v["state"]["lockedPriceH"] == 5900, v["state"])
 s, v2 = call("POST", f"/api/business/billing/invoices/{inv}/verify", {}, ct)
-pays = sql("MYPOS_CONTROL", f"select count(*) from control.payment where note = 'Nazad invoice {inv}'")
+pays = sql("MYPOS_CONTROL", f"select count(*) from control.payment where note like 'Nazad invoice {inv},%'")
 check("verify again: one payment only, coupon counted once", v2["status"] == "paid" and pays == "1" and sql("MYPOS_CONTROL", "select used from control.coupon where code = 'QA10'") == "1", (pays,))
 s, q = call("POST", "/api/business/billing/quote", {"plan": "Basic", "cycle": "monthly", "coupon": "QA10"}, ct)
 check("coupon once per client", q["couponError"] == "You have already used this code.", q)
@@ -175,7 +179,10 @@ s, r = call("POST", f"/api/business/billing/invoices/{co['invoiceId']}/verify", 
 check("another business cannot touch this invoice", s in (401, 403, 404), s)
 s, q = call("POST", "/api/business/billing/quote", {"plan": "Basic", "cycle": "monthly"}, ct)
 check("moving from a year of Management to Basic monthly: nothing to pay, the unused value becomes extra days", q["amountH"] == 0 and q["bonusDays"] > 300, q)
-call("PUT", "/api/sa/billing/settings", {"secretKey": "sk_test_wrong"}, at)
+s, r = call("PUT", "/api/sa/billing/settings", {"secretKey": "sk_test_wrong"}, at)
+check("a cut-short secret key is refused before saving", s == 422 and "looks wrong" in r["message"], r)
+s, r = call("PUT", "/api/sa/billing/settings", {"secretKey": " sk_test_" + "w" * 30 + "\u200b\n"}, at)
+check("saving a key Moyasar refuses: Ayn says so straight away", s == 200 and r["keyCheck"]["ok"] is False and r["keyCheck"]["httpStatus"] == 401, r.get("keyCheck"))
 s, r = call("POST", "/api/business/billing/checkout", {"plan": "Management", "cycle": "annual"}, ct)
 check("Moyasar refuses the key: clear error, no charge", s == 502 and "secret key" in r["message"], r)
 call("PUT", "/api/sa/billing/settings", {"secretKey": SK}, at)

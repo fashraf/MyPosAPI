@@ -105,21 +105,19 @@ public static class Billing
     public static async Task<string?> SecretKeyAsync(ControlStore control, IConfiguration config, CancellationToken ct) =>
         Secret(config, await PlatformSettings.GetAsync(control, Plans.SecretKey, ct));
 
-    private static string Base() => (Environment.GetEnvironmentVariable("MOYASAR_BASE_URL") ?? "https://api.moyasar.com").TrimEnd('/');
+    public sealed record MoyasarInvoice(bool Ok, string? Id, string? Url, string? Status, long Amount, string? Currency, string? PaymentId, string? Error, MoyasarPayment? Paid = null);
 
-    private static HttpRequestMessage Req(HttpMethod m, string path, string secret, JsonObject? body = null)
+    static MoyasarInvoice ToInvoice(MoyasarCall r)
     {
-        var req = new HttpRequestMessage(m, Base() + path);
-        req.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(secret + ":")));
-        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        if (body is not null) req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-        return req;
+        if (!r.Ok || r.Body is not JsonNode j) return new(false, null, null, null, 0, null, null, r.Error ?? "Moyasar did not answer.");
+        var paid = (j["payments"] as JsonArray)?.FirstOrDefault(p => p?["status"]?.ToString() == "paid");
+        long amount = 0; try { amount = j["amount"]?.GetValue<long>() ?? 0; } catch (Exception e) when (e is FormatException or InvalidOperationException) { amount = 0; }
+        return new(true, j["id"]?.ToString(), j["url"]?.ToString(), j["status"]?.ToString(), amount, j["currency"]?.ToString(), paid?["id"]?.ToString(), null,
+            paid is null ? null : MoyasarPayment.From(paid));
     }
 
-    public sealed record MoyasarInvoice(bool Ok, string? Id, string? Url, string? Status, long Amount, string? Currency, string? PaymentId, string? Error);
-
-    public static async Task<MoyasarInvoice> CreateInvoiceAsync(HttpClient http, string secret, long amountH, string currency, string description, string callbackUrl,
-        string successUrl, string backUrl, long invoiceId, long tenantId, CancellationToken ct)
+    public static async Task<MoyasarInvoice> CreateInvoiceAsync(ControlStore control, HttpClient http, string secret, long amountH, string currency, string description, string callbackUrl,
+        string successUrl, string backUrl, long invoiceId, long tenantId, string actor, CancellationToken ct)
     {
         var body = new JsonObject
         {
@@ -128,36 +126,11 @@ public static class Billing
             ["expired_at"] = DateTime.UtcNow.AddHours(24).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
             ["metadata"] = new JsonObject { ["nazad_invoice"] = invoiceId.ToString(CultureInfo.InvariantCulture), ["client"] = tenantId.ToString(CultureInfo.InvariantCulture) },
         };
-        return await SendAsync(http, Req(HttpMethod.Post, "/v1/invoices", secret, body), ct);
+        return ToInvoice(await Moyasar.CallAsync(control, http, HttpMethod.Post, "/v1/invoices", secret, body, invoiceId, tenantId, actor, ct));
     }
 
-    public static Task<MoyasarInvoice> FetchInvoiceAsync(HttpClient http, string secret, string id, CancellationToken ct) =>
-        SendAsync(http, Req(HttpMethod.Get, "/v1/invoices/" + Uri.EscapeDataString(id), secret), ct);
-
-    private static async Task<MoyasarInvoice> SendAsync(HttpClient http, HttpRequestMessage req, CancellationToken ct)
-    {
-        using (req)
-        {
-            try
-            {
-                using var res = await http.SendAsync(req, ct);
-                var text = await res.Content.ReadAsStringAsync(ct);
-                if (!res.IsSuccessStatusCode)
-                {
-                    var msg = (int)res.StatusCode == 401 ? "Moyasar refused the secret key (check Ayn → Settings → Billing)." : $"Moyasar answered {(int)res.StatusCode}.";
-                    try { if (JsonNode.Parse(text)?["message"]?.ToString() is { Length: > 0 } m) msg += " " + m; } catch (JsonException) { }
-                    return new(false, null, null, null, 0, null, null, msg);
-                }
-                var j = JsonNode.Parse(text)!;
-                var paid = (j["payments"] as JsonArray)?.FirstOrDefault(p => p?["status"]?.ToString() == "paid");
-                return new(true, j["id"]?.ToString(), j["url"]?.ToString(), j["status"]?.ToString(), j["amount"]?.GetValue<long>() ?? 0, j["currency"]?.ToString(), paid?["id"]?.ToString(), null);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
-            {
-                return new(false, null, null, null, 0, null, null, "Moyasar could not be reached.");
-            }
-        }
-    }
+    public static async Task<MoyasarInvoice> FetchInvoiceAsync(ControlStore control, HttpClient http, string secret, string id, long invoiceId, long tenantId, string actor, CancellationToken ct) =>
+        ToInvoice(await Moyasar.CallAsync(control, http, HttpMethod.Get, "/v1/invoices/" + Uri.EscapeDataString(id), secret, null, invoiceId, tenantId, actor, ct));
 
     public static string Token() => Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
 
@@ -167,26 +140,73 @@ public static class Billing
     /// Checks the invoice with Moyasar (never trusts the caller), and when it is paid for the exact amount, adds the time
     /// to the plan. Safe to call any number of times: the first call that sees "paid" does the work.
     /// </summary>
-    public static async Task<(string Status, string? Error)> SettleAsync(ControlStore control, IConfiguration config, HttpClient http, long invoiceId, string by, CancellationToken ct)
+    public static async Task<(string Status, string? Error)> SettleAsync(ControlStore control, IConfiguration config, HttpClient http, long invoiceId, string by, CancellationToken ct,
+        string? paymentHint = null)
     {
         IDictionary<string, object?>? inv;
         await using (var c = await control.OpenAsync(ct))
             inv = (await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
         if (inv is null) return ("missing", "Invoice not found.");
+        var tenantId = Convert.ToInt64(inv["tenant_id"]);
         if ((string)inv["status"]! == "paid") return ("paid", null);
         var amount = Convert.ToInt64(inv["amount_h"]);
-        string? paymentId = null;
+        MoyasarPayment? pay = null;
         if (amount > 0)
         {
             var secret = await SecretKeyAsync(control, config, ct);
-            if (secret is null || inv["moyasar_invoice_id"] is not string mid) return ("pending", "Payments are not set up.");
-            var m = await FetchInvoiceAsync(http, secret, mid, ct);
-            if (!m.Ok) return ("pending", m.Error);
-            if (m.Status != "paid") return (m.Status is "expired" or "canceled" or "failed" ? await MarkAsync(control, invoiceId, m.Status == "canceled" ? "cancelled" : m.Status!, ct) : "pending", null);
-            if (m.Amount != amount || !string.Equals(m.Currency, "SAR", StringComparison.OrdinalIgnoreCase)) return ("pending", "The paid amount does not match the invoice. Contact support.");
-            paymentId = m.PaymentId;
+            if (secret is null) return await FailAsync(control, invoiceId, tenantId, by, "Payments are not set up (no Moyasar secret key).", ct);
+            if ((inv["checkout_mode"] as string) == "form")
+            {
+                /* Moyasar's form on our page: the payment id comes from the browser (or the webhook), so the payment
+                   itself must say it is for this invoice, and no other invoice may already use it. */
+                var pid = paymentHint ?? inv["moyasar_payment_id"] as string;
+                if (string.IsNullOrWhiteSpace(pid)) return ("pending", null);
+                var (ok, p, err) = await Moyasar.PaymentAsync(control, http, secret, pid, invoiceId, tenantId, by, ct);
+                if (!ok || p is null) return ("pending", err);
+                var mine = p.MetaInvoice == invoiceId.ToString(CultureInfo.InvariantCulture) || (p.Description ?? "").Contains($"#{invoiceId} ", StringComparison.Ordinal);
+                if (!mine) return await FailAsync(control, invoiceId, tenantId, by, $"Payment {p.Id} is not for invoice {invoiceId}.", ct, p);
+                await using (var c = await control.OpenAsync(ct))
+                {
+                    if (await control.Query(c).Query("control.billing_invoice").Where("moyasar_payment_id", p.Id).WhereNot("invoice_id", invoiceId).ExistsAsync(cancellationToken: ct))
+                        return await FailAsync(control, invoiceId, tenantId, by, $"Payment {p.Id} was already used for another invoice.", ct, p);
+                    await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).Where("status", "pending").UpdateAsync(Details(p), cancellationToken: ct);
+                }
+                if (p.Status != "paid")
+                    return (p.Status is "failed" ? "failed" : "pending", p.Message ?? $"Payment is {p.Status}.");
+                if (p.Amount != amount || !string.Equals(p.Currency, "SAR", StringComparison.OrdinalIgnoreCase))
+                    return await FailAsync(control, invoiceId, tenantId, by, $"Paid {p.Amount / 100m:0.00} {p.Currency}, but the invoice is {amount / 100m:0.00} SAR. Contact support.", ct, p);
+                pay = p;
+            }
+            else
+            {
+                if (inv["moyasar_invoice_id"] is not string mid) return ("pending", "No Moyasar invoice yet.");
+                var m = await FetchInvoiceAsync(control, http, secret, mid, invoiceId, tenantId, by, ct);
+                if (!m.Ok) return ("pending", m.Error);
+                if (m.Status != "paid") return (m.Status is "expired" or "canceled" or "failed" ? await MarkAsync(control, invoiceId, m.Status == "canceled" ? "cancelled" : m.Status!, ct) : "pending", null);
+                if (m.Amount != amount || !string.Equals(m.Currency, "SAR", StringComparison.OrdinalIgnoreCase))
+                    return await FailAsync(control, invoiceId, tenantId, by, "The paid amount does not match the invoice. Contact support.", ct);
+                pay = m.Paid ?? (m.PaymentId is null ? null : new MoyasarPayment(m.PaymentId, "paid", m.Amount, m.Currency, null, null, null, null, null, null, null, null, mid, null));
+                if (pay is not null)
+                    await using (var c = await control.OpenAsync(ct))
+                        await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).Where("status", "pending").UpdateAsync(Details(pay), cancellationToken: ct);
+            }
         }
-        return await ActivateAsync(control, invoiceId, paymentId, by, ct);
+        return await ActivateAsync(control, invoiceId, pay?.Id, by, ct);
+    }
+
+    static Dictionary<string, object?> Details(MoyasarPayment p) => new()
+    {
+        ["moyasar_payment_id"] = p.Id, ["payment_method"] = p.Method, ["card_brand"] = p.Brand, ["card_masked"] = p.Masked, ["gateway_reference"] = p.Reference,
+        ["auth_code"] = p.AuthCode, ["fee_h"] = p.FeeH, ["last_message"] = p.Message is { Length: > 500 } m ? m[..500] : p.Message,
+    };
+
+    static async Task<(string, string?)> FailAsync(ControlStore control, long invoiceId, long tenantId, string by, string message, CancellationToken ct, MoyasarPayment? p = null)
+    {
+        await Log.AddAsync(control, p is null ? new BillingStep(invoiceId, tenantId, "nazad", "error", false, Message: message, Actor: by)
+            : p.Step(invoiceId, tenantId, "nazad", "error", false, null, null, by) with { Message = message }, ct);
+        await using (var c = await control.OpenAsync(ct))
+            await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).UpdateAsync(new Dictionary<string, object?> { ["error"] = message.Length > 500 ? message[..500] : message }, cancellationToken: ct);
+        return ("pending", message);
     }
 
     private static async Task<string> MarkAsync(ControlStore control, long invoiceId, string status, CancellationToken ct)
@@ -228,11 +248,14 @@ public static class Billing
         }, tx, cancellationToken: ct);
         await q.Query("control.billing_invoice").Where("invoice_id", invoiceId).UpdateAsync(new Dictionary<string, object?> { ["period_start_utc"] = start, ["period_end_utc"] = end }, tx, cancellationToken: ct);
         var amount = Convert.ToInt64(inv["amount_h"]);
+        /* Our receipt number: 800001, 800002 … given here, inside the paying transaction. */
+        var receipt = (await q.Query("control.billing_invoice").AsMax("receipt_no").FirstOrDefaultAsync<long?>(tx, cancellationToken: ct) ?? 800000) + 1;
+        await q.Query("control.billing_invoice").Where("invoice_id", invoiceId).UpdateAsync(new Dictionary<string, object?> { ["receipt_no"] = receipt, ["error"] = null }, tx, cancellationToken: ct);
         if (amount > 0)
             await q.Query("control.payment").InsertAsync(new Dictionary<string, object?>
             {
                 ["tenant_id"] = tenantId, ["amount_h"] = amount, ["method"] = "moyasar", ["reference"] = paymentId ?? inv["moyasar_invoice_id"],
-                ["period"] = $"{plan} {cycle} {start:yyyy-MM-dd}→{end:yyyy-MM-dd}", ["note"] = $"Nazad invoice {invoiceId}", ["paid_on"] = now.Date,
+                ["period"] = $"{plan} {cycle} {start:yyyy-MM-dd}→{end:yyyy-MM-dd}", ["note"] = $"Nazad invoice {invoiceId}, receipt {receipt}", ["paid_on"] = now.Date,
                 ["recorded_by"] = by, ["recorded_at_utc"] = now,
             }, tx, cancellationToken: ct);
         if (inv["coupon_code"] is string code)
@@ -252,6 +275,8 @@ public static class Billing
         }, tx, cancellationToken: ct);
         await tx.CommitAsync(ct);
         Subscriptions.Forget(tenantId); control.Forget();
+        await Log.AddAsync(control, new BillingStep(invoiceId, tenantId, "nazad", "activated", PaymentId: paymentId, PaymentStatus: "paid", AmountH: amount,
+            Message: $"Receipt {receipt}: {plan} {cycle} from {start:yyyy-MM-dd} to {end:yyyy-MM-dd}.", Actor: by), ct);
         return ("paid", null);
     }
 }

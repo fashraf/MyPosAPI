@@ -29,26 +29,74 @@ public static class AynBillingEndpoints
         var g = app.MapGroup("/api/sa/billing").WithTags("Ayn").RequireRateLimiting("standard")
             .RequireAuthorization(p => p.RequireRole(SuperAdmin.SuperAdminEndpoints.Role));
 
-        g.MapGet("/settings", SettingsAsync);
-        g.MapPut("/settings", async (BillingSettingsBody b, ControlStore control, IConfiguration config, ICurrentUser u, HttpContext http, CancellationToken ct) =>
+        g.MapGet("/settings", (ControlStore control, IConfiguration config, HttpContext http, CancellationToken ct) => SettingsAsync(control, config, http, ct, null));
+        g.MapPut("/settings", async (BillingSettingsBody b, ControlStore control, IConfiguration config, ICurrentUser u, HttpContext http, IHttpClientFactory hf, CancellationToken ct) =>
         {
+            var secret = b.SecretKey is null ? null : Clean(b.SecretKey);
+            var current = await Plans.ConfigAsync(control, ct);
             if (b.Config is { } cfg)
             {
                 if (cfg.TrialDays is < 0 or > 365 || cfg.GraceHours is < 0 or > 168 || cfg.KeepPriceDays is < 0 or > 365) return Fail(422, "Trial 0–365 days, grace 0–168 hours, keep-price 0–365 days.");
-                if (cfg.PublishableKey is { Length: > 0 } pk && !pk.StartsWith("pk_", StringComparison.Ordinal)) return Fail(422, "The publishable key starts with pk_.");
-                if (cfg.ReturnBaseUrl is { Length: > 0 } rb && !Uri.TryCreate(rb, UriKind.Absolute, out _)) return Fail(422, "The return address must be a full address, e.g. https://pos.nazad.sa.");
-                await PlatformSettings.SetAsync(control, Plans.ConfigKey, JsonSerializer.Serialize(cfg, Plans.Json), u.Username, ct);
+                var pk = cfg.PublishableKey is null ? null : Clean(cfg.PublishableKey);
+                if (pk is { Length: > 0 } && !KeyOk(pk, "pk_")) return Fail(422, "The publishable key looks wrong. Copy it again from Moyasar → Settings → API Keys: it starts with pk_test_ or pk_live_ and has no spaces or dots.");
+                if (cfg.ReturnBaseUrl is { Length: > 0 } rb && (!Uri.TryCreate(rb.Trim(), UriKind.Absolute, out var ru) || ru.Scheme != "https" && ru.Host is not ("localhost" or "127.0.0.1")))
+                    return Fail(422, "The return address must be a full https address, e.g. https://pos.wateeq.com.");
+                var methods = (cfg.Methods ?? []).Where(x => x is "creditcard" or "applepay" or "stcpay").Distinct().ToArray();
+                var networks = (cfg.Networks ?? []).Where(x => x is "mada" or "visa" or "mastercard" or "amex").Distinct().ToArray();
+                if (methods.Length == 0) return Fail(422, "Choose at least one payment method.");
+                if (methods.Contains("creditcard") && networks.Length == 0) return Fail(422, "Choose at least one card network (mada, Visa, Mastercard, Amex).");
+                if (cfg.ApplePayAssociation is { Length: > 20000 }) return Fail(422, "The Apple Pay file is too long. Paste the file Moyasar gives (Settings → Apple Pay Domains → Download).");
+                cfg = cfg with
+                {
+                    PublishableKey = pk, ReturnBaseUrl = cfg.ReturnBaseUrl?.Trim().TrimEnd('/') is { Length: > 0 } r ? r : null, Methods = methods, Networks = networks,
+                    CheckoutMode = cfg.CheckoutMode == "invoice" ? "invoice" : "form", ApplePayLabel = string.IsNullOrWhiteSpace(cfg.ApplePayLabel) ? "Nazad" : cfg.ApplePayLabel.Trim(),
+                    ApplePayAssociation = string.IsNullOrWhiteSpace(cfg.ApplePayAssociation) ? null : cfg.ApplePayAssociation.Trim(),
+                };
+                current = cfg;
             }
+            if (secret is { Length: > 0 } && !KeyOk(secret, "sk_")) return Fail(422, "The secret key looks wrong. Copy it again from Moyasar → Settings → API Keys: it starts with sk_test_ or sk_live_ and has no spaces or dots.");
+            var storedSecret = secret is { Length: > 0 } ? secret : await Billing.SecretKeyAsync(control, config, ct);
+            if (current.PublishableKey is { Length: > 0 } p2 && storedSecret is { Length: > 0 } && b.ClearSecret != true && Mode(p2) != Mode(storedSecret))
+                return Fail(422, $"The publishable key is a {Mode(p2)} key but the secret key is a {Mode(storedSecret)} key. Use both test keys or both live keys.");
+            if (b.Config is not null) await PlatformSettings.SetAsync(control, Plans.ConfigKey, JsonSerializer.Serialize(current with { Mode = storedSecret is null ? current.Mode : Mode(storedSecret) }, Plans.Json), u.Username, ct);
             if (b.ClearSecret == true) await PlatformSettings.SetAsync(control, Plans.SecretKey, null, u.Username, ct);
-            else if (!string.IsNullOrWhiteSpace(b.SecretKey))
-            {
-                if (!b.SecretKey.StartsWith("sk_", StringComparison.Ordinal)) return Fail(422, "The secret key starts with sk_.");
-                await PlatformSettings.SetAsync(control, Plans.SecretKey, SecretBox.Protect(b.SecretKey.Trim(), config, Plans.Purpose), u.Username, ct);
-            }
+            else if (secret is { Length: > 0 }) await PlatformSettings.SetAsync(control, Plans.SecretKey, SecretBox.Protect(secret, config, Plans.Purpose), u.Username, ct);
             if (!string.IsNullOrWhiteSpace(b.WebhookSecret))
                 await PlatformSettings.SetAsync(control, Plans.WebhookKey, SecretBox.Protect(b.WebhookSecret.Trim(), config, Plans.Purpose), u.Username, ct);
             await control.LogAsync(null, "billing_settings", "Billing settings changed (keys not logged)", u.Username, ct);
-            return await SettingsAsync(control, config, http, ct);
+            /* A new secret key is tried with Moyasar straight away, so a wrong key shows here and not at a customer's checkout. */
+            object? keyCheck = null;
+            if (secret is { Length: > 0 })
+            {
+                var (ok, httpStatus, message) = await Moyasar.TestAsync(control, Http(hf), secret, "Ayn: " + u.Username, ct);
+                keyCheck = new { ok, httpStatus, message };
+            }
+            return await SettingsAsync(control, config, http, ct, keyCheck);
+        });
+        g.MapPost("/test-connection", async (ControlStore control, IConfiguration config, IHttpClientFactory hf, ICurrentUser u, CancellationToken ct) =>
+        {
+            var secret = await Billing.SecretKeyAsync(control, config, ct);
+            if (secret is null) return Results.Ok(new { ok = false, httpStatus = 0, message = "No secret key saved yet." });
+            var (ok, httpStatus, message) = await Moyasar.TestAsync(control, Http(hf), secret, "Ayn: " + u.Username, ct);
+            return Results.Ok(new { ok, httpStatus, message });
+        });
+        g.MapGet("/invoices/{invoiceId:long}/timeline", async (long invoiceId, ControlStore control, CancellationToken ct) =>
+        {
+            await using var c = await control.OpenAsync(ct);
+            var inv = (await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+            if (inv is null) return Results.NotFound();
+            var rows = (await control.Query(c).Query("control.billing_event").Where("invoice_id", invoiceId).OrderBy("event_id").Limit(500).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>();
+            return Results.Ok(new { invoice = BillingEndpoints.InvoiceView(inv), steps = rows.Select(r => Log.View(r, true)) });
+        });
+        /* The payment log: every step on every invoice (and key tests, webhooks that matched nothing), newest first. */
+        g.MapGet("/events", async (bool? errors, long? tenantId, int? take, ControlStore control, CancellationToken ct) =>
+        {
+            await using var c = await control.OpenAsync(ct);
+            var q = control.Query(c).Query("control.billing_event").OrderByDesc("event_id").Limit(Math.Clamp(take ?? 300, 1, 1000));
+            if (errors == true) q = q.Where("ok", false);
+            if (tenantId is { } tid) q = q.Where("tenant_id", tid);
+            var rows = (await q.GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>();
+            return Results.Ok(rows.Select(r => Log.View(r, true)));
         });
 
         g.MapGet("/plans", async (ControlStore control, CancellationToken ct) =>
@@ -166,29 +214,32 @@ public static class AynBillingEndpoints
         g.MapPost("/reminders/run", async (ReminderWorker worker, CancellationToken ct) => Results.Ok(new { sent = await worker.RunAsync(ct) }));
     }
 
+    private static HttpClient Http(IHttpClientFactory f) { var c = f.CreateClient("moyasar"); c.Timeout = TimeSpan.FromSeconds(20); return c; }
+
+    /// <summary>Keys pasted from a dashboard often carry spaces, line breaks or invisible characters: drop them.</summary>
+    private static string Clean(string v) => new(v.Where(ch => !char.IsWhiteSpace(ch) && !char.IsControl(ch) && ch is not '\u200b' and not '\ufeff' and not '\u200e' and not '\u200f').ToArray());
+    private static bool KeyOk(string v, string prefix) =>
+        System.Text.RegularExpressions.Regex.IsMatch(v, "^" + prefix + "(test|live)_[A-Za-z0-9]{16,}$");
+    private static string Mode(string key) => key.Contains("_live_", StringComparison.Ordinal) ? "live" : "test";
+
     private static IResult Fail(int status, string en) => Results.Json(new { code = "validation_failed", message = en, messageEn = en }, statusCode: status);
 
-    private static async Task<IResult> SettingsAsync(ControlStore control, IConfiguration config, HttpContext http, CancellationToken ct)
+    private static Task<IResult> SettingsAsync(ControlStore control, IConfiguration config, HttpContext http, CancellationToken ct) => SettingsAsync(control, config, http, ct, null);
+
+    private static async Task<IResult> SettingsAsync(ControlStore control, IConfiguration config, HttpContext http, CancellationToken ct, object? keyCheck)
     {
         var cfg = await Plans.ConfigAsync(control, ct);
         var sk = await Billing.SecretKeyAsync(control, config, ct);
         var wh = await PlatformSettings.GetAsync(control, Plans.WebhookKey, ct);
-        /* The public address: behind the proxy Request.Host is the container's own address (127.0.0.1:5201),
-           which Moyasar can never reach. Prefer the forwarded host, then the configured return address. */
-        var fwdHost = http.Request.Headers["X-Forwarded-Host"].FirstOrDefault()?.Split(',')[0].Trim();
-        var proto = http.Request.Headers["X-Forwarded-Proto"].FirstOrDefault()?.Split(',')[0].Trim() ?? http.Request.Scheme;
-        var reqHost = http.Request.Host.Host;
-        var internalHost = reqHost is "localhost" or "127.0.0.1" or "api" || System.Net.IPAddress.TryParse(reqHost, out _);
-        var host = !string.IsNullOrEmpty(fwdHost) ? $"https://{fwdHost}"
-            : internalHost && !string.IsNullOrWhiteSpace(cfg.ReturnBaseUrl) ? cfg.ReturnBaseUrl!.TrimEnd('/')
-            : !internalHost ? $"https://{http.Request.Host}"   // Moyasar only accepts https
-            : $"{proto}://{http.Request.Host}";
+        var host = BillingEndpoints.PublicBase(http, cfg);
         var verification = await PlatformSettings.GetAsync(control, Plans.VerificationKey, ct);
         return Results.Ok(new
         {
             config = cfg, secretSet = sk is not null, secretEnds = sk is { Length: > 4 } ? sk[^4..] : null, secretMode = sk?.StartsWith("sk_live", StringComparison.Ordinal) == true ? "live" : sk is null ? null : "test",
             webhookSet = wh is not null, webhookUrl = host + "/api/sa/billing/moyasar/webhook",
             webhookVerification = verification is null ? null : System.Text.Json.Nodes.JsonNode.Parse(verification),
+            publicBase = host, applePayFileUrl = host + "/.well-known/apple-developer-merchantid-domain-association", keyCheck,
+            publishableMode = cfg.PublishableKey is { Length: > 0 } pk ? Mode(pk) : null,
         });
     }
 
