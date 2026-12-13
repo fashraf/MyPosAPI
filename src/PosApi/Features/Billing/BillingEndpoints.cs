@@ -199,7 +199,19 @@ public static class BillingEndpoints
         var log = logs.CreateLogger("Moyasar");
         var expected = Billing.Secret(config, await Settings.PlatformSettings.GetAsync(control, Plans.WebhookKey, ct));
         var given = body["secret_token"]?.ToString() ?? "";
-        if (expected is null || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(given)))
+        var matched = expected is not null && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(given));
+        /* Moyasar proves we own the URL by sending a 6-digit code that must be typed back into its dashboard.
+           Keep the latest one (it expires in 30 minutes) so Ayn can show it. Nothing else happens on this event. */
+        if (string.Equals(body["type"]?.ToString(), "webhook_verification", StringComparison.OrdinalIgnoreCase))
+        {
+            var code = body["data"]?["verification_code"]?.ToString();
+            if (string.IsNullOrEmpty(code) || code.Length > 12) return Results.BadRequest();
+            var saved = new JsonObject { ["code"] = code, ["atUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture), ["secretMatched"] = matched };
+            await Settings.PlatformSettings.SetAsync(control, Plans.VerificationKey, saved.ToJsonString(), "Moyasar", ct);
+            log.LogInformation("Moyasar webhook verification received (secret matched: {Matched}).", matched);
+            return Results.Ok(new { received = true });
+        }
+        if (!matched || expected is null || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(given)))
         {
             log.LogWarning("Moyasar webhook refused: wrong or missing secret.");
             return Results.Unauthorized();

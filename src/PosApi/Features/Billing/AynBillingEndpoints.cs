@@ -173,11 +173,22 @@ public static class AynBillingEndpoints
         var cfg = await Plans.ConfigAsync(control, ct);
         var sk = await Billing.SecretKeyAsync(control, config, ct);
         var wh = await PlatformSettings.GetAsync(control, Plans.WebhookKey, ct);
-        var host = $"{(http.Request.Headers["X-Forwarded-Proto"].FirstOrDefault() ?? http.Request.Scheme)}://{http.Request.Host}";
+        /* The public address: behind the proxy Request.Host is the container's own address (127.0.0.1:5201),
+           which Moyasar can never reach. Prefer the forwarded host, then the configured return address. */
+        var fwdHost = http.Request.Headers["X-Forwarded-Host"].FirstOrDefault()?.Split(',')[0].Trim();
+        var proto = http.Request.Headers["X-Forwarded-Proto"].FirstOrDefault()?.Split(',')[0].Trim() ?? http.Request.Scheme;
+        var reqHost = http.Request.Host.Host;
+        var internalHost = reqHost is "localhost" or "127.0.0.1" or "api" || System.Net.IPAddress.TryParse(reqHost, out _);
+        var host = !string.IsNullOrEmpty(fwdHost) ? $"https://{fwdHost}"
+            : internalHost && !string.IsNullOrWhiteSpace(cfg.ReturnBaseUrl) ? cfg.ReturnBaseUrl!.TrimEnd('/')
+            : !internalHost ? $"https://{http.Request.Host}"   // Moyasar only accepts https
+            : $"{proto}://{http.Request.Host}";
+        var verification = await PlatformSettings.GetAsync(control, Plans.VerificationKey, ct);
         return Results.Ok(new
         {
             config = cfg, secretSet = sk is not null, secretEnds = sk is { Length: > 4 } ? sk[^4..] : null, secretMode = sk?.StartsWith("sk_live", StringComparison.Ordinal) == true ? "live" : sk is null ? null : "test",
             webhookSet = wh is not null, webhookUrl = host + "/api/sa/billing/moyasar/webhook",
+            webhookVerification = verification is null ? null : System.Text.Json.Nodes.JsonNode.Parse(verification),
         });
     }
 

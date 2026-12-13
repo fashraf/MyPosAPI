@@ -37,7 +37,7 @@ public sealed record BillingConfig
 
 public static class Plans
 {
-    public const string ConfigKey = "billing.config", SecretKey = "billing.moyasar_secret_enc", WebhookKey = "billing.moyasar_webhook_enc", Purpose = "billing";
+    public const string ConfigKey = "billing.config", SecretKey = "billing.moyasar_secret_enc", WebhookKey = "billing.moyasar_webhook_enc", VerificationKey = "billing.moyasar_webhook_verification", Purpose = "billing";
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     /// <summary>The rows of the plan comparison, in order. "Sales without an annual cap" is a limit (SalesPerYear), not a key.</summary>
