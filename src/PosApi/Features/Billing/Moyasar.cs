@@ -70,8 +70,9 @@ public static class Moyasar
                     _ => $"Moyasar answered {code}.",
                 } + (string.IsNullOrEmpty(said) ? "" : $" Moyasar: \"{said}\"") + (errors is { Length: > 2 } ? $" {errors}" : "");
             }
+            /* A payment Moyasar returns as failed is a failed step, even though the call itself worked. */
             var step = j is JsonObject o && o["id"] is not null && o["source"] is not null
-                ? MoyasarPayment.From(o).Step(invoiceId, tenantId, "moyasar", "moyasar.response", res.IsSuccessStatusCode, code, Log.Clean(text), actor) with { Message = error ?? MoyasarPayment.From(o).Message }
+                ? MoyasarPayment.From(o).Step(invoiceId, tenantId, "moyasar", "moyasar.response", res.IsSuccessStatusCode && o["status"]?.ToString() is not ("failed" or "voided" or "canceled"), code, Log.Clean(text), actor) with { Message = error ?? MoyasarPayment.From(o).Message }
                 : new BillingStep(invoiceId, tenantId, "moyasar", "moyasar.response", res.IsSuccessStatusCode, code, MoyasarInvoiceId: j?["id"]?.ToString() is { } id && path.StartsWith("/v1/invoices", StringComparison.Ordinal) ? id : null,
                     PaymentStatus: j?["status"]?.ToString(), Message: error, Detail: Log.Clean(text), Actor: actor);
             await Log.AddAsync(control, step, ct);
@@ -158,11 +159,14 @@ public static class Log
         }
     }
 
+    /// <summary>Times are stored in UTC without a zone: send them marked as UTC so browsers show local time correctly.</summary>
+    public static object? Utc(object? v) => v is DateTime d ? DateTime.SpecifyKind(d, DateTimeKind.Utc) : v;
+
     public static object View(IDictionary<string, object?> r, bool full) => new
     {
         id = Convert.ToInt64(r["event_id"]).ToString(CultureInfo.InvariantCulture), invoiceId = r["invoice_id"] is null ? null : Convert.ToInt64(r["invoice_id"]).ToString(CultureInfo.InvariantCulture),
         tenantId = r["tenant_id"] is null ? null : Convert.ToInt64(r["tenant_id"]).ToString(CultureInfo.InvariantCulture),
-        atUtc = r["at_utc"], side = r["side"], kind = r["kind"], ok = r["ok"], httpStatus = r["http_status"], moyasarInvoiceId = r["moyasar_invoice_id"], paymentId = r["moyasar_payment_id"],
+        atUtc = Utc(r["at_utc"]), side = r["side"], kind = r["kind"], ok = r["ok"], httpStatus = r["http_status"], moyasarInvoiceId = r["moyasar_invoice_id"], paymentId = r["moyasar_payment_id"],
         paymentStatus = r["payment_status"], method = r["payment_method"], brand = r["card_brand"], masked = r["card_masked"], reference = r["gateway_reference"],
         authCode = r["auth_code"], amountH = r["amount_h"], message = r["message"], detail = full ? r["detail"] : null, actor = full ? r["actor"] : null,
     };
