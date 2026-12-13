@@ -33,6 +33,17 @@ public sealed record BillingConfig
     public string Currency { get; init; } = "SAR";
     /// <summary>Address customers come back to after paying, e.g. https://pos.nazad.sa. Empty = the page they paid from.</summary>
     public string? ReturnBaseUrl { get; init; }
+    /// <summary>form = Moyasar's payment form inside POSMAIN (choose the methods below); invoice = Moyasar's own invoice page.</summary>
+    public string CheckoutMode { get; init; } = "form";
+    /// <summary>creditcard (mada, Visa, Mastercard, Amex), applepay, stcpay.</summary>
+    public string[] Methods { get; init; } = ["creditcard", "applepay", "stcpay"];
+    /// <summary>Card networks the form accepts.</summary>
+    public string[] Networks { get; init; } = ["mada", "visa", "mastercard"];
+    /// <summary>The name on the Apple Pay sheet.</summary>
+    public string ApplePayLabel { get; init; } = "Nazad";
+    /// <summary>Apple Pay domain association file from Moyasar (Settings → Apple Pay Domains), served at
+    /// /.well-known/apple-developer-merchantid-domain-association on every POSMAIN address.</summary>
+    public string? ApplePayAssociation { get; init; }
 }
 
 public static class Plans
