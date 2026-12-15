@@ -12,11 +12,13 @@ namespace PosApi.Features.Billing;
 /// <summary>One step of a subscription payment, as stored in control.billing_event.</summary>
 public sealed record BillingStep(long? InvoiceId, long? TenantId, string Side, string Kind, bool Ok = true, int? Http = null,
     string? MoyasarInvoiceId = null, string? PaymentId = null, string? PaymentStatus = null, string? Method = null, string? Brand = null,
-    string? Masked = null, string? Reference = null, string? AuthCode = null, long? AmountH = null, string? Message = null, string? Detail = null, string? Actor = null);
+    string? Masked = null, string? Reference = null, string? AuthCode = null, long? AmountH = null, string? Message = null, string? Detail = null, string? Actor = null,
+    string? ResponseCode = null, bool RealCard = false);
 
 /// <summary>What we keep of a Moyasar payment (no card number beyond Moyasar's own masked form, no tokens).</summary>
 public sealed record MoyasarPayment(string Id, string? Status, long Amount, string? Currency, string? Description, string? Method, string? Brand,
-    string? Masked, string? Reference, string? AuthCode, string? Message, long? FeeH, string? InvoiceId, string? MetaInvoice)
+    string? Masked, string? Reference, string? AuthCode, string? Message, long? FeeH, string? InvoiceId, string? MetaInvoice,
+    string? ResponseCode = null, string? Issuer = null)
 {
     public static MoyasarPayment From(JsonNode p)
     {
@@ -25,11 +27,13 @@ public sealed record MoyasarPayment(string Id, string? Status, long Amount, stri
         long? Num(JsonNode? n, string k) { try { return n?[k] is JsonValue v ? v.GetValue<long>() : null; } catch (Exception e) when (e is FormatException or InvalidOperationException) { return null; } }
         return new MoyasarPayment(Str(p, "id") ?? "", Str(p, "status"), Num(p, "amount") ?? 0, Str(p, "currency"), Str(p, "description"),
             Str(s, "type"), Str(s, "company"), Str(s, "number") ?? Str(s, "mobile"), Str(s, "reference_number") ?? Str(s, "gateway_id"),
-            Str(s, "authorization_code"), Str(s, "message"), Num(p, "fee"), Str(p, "invoice_id"), Str(p["metadata"], "nazad_invoice"));
+            Str(s, "authorization_code"), Str(s, "message"), Num(p, "fee"), Str(p, "invoice_id"), Str(p["metadata"], "nazad_invoice"),
+            Str(s, "response_code"), Str(s, "issuer_name"));
     }
 
     public BillingStep Step(long? invoiceId, long? tenantId, string side, string kind, bool ok, int? http, string? detail, string? actor) =>
-        new(invoiceId, tenantId, side, kind, ok, http, InvoiceId, Id, Status, Method, Brand, Masked, Reference, AuthCode, Amount, Message, detail, actor);
+        new(invoiceId, tenantId, side, kind, ok, http, InvoiceId, Id, Status, Method, Brand, Masked, Reference, AuthCode, Amount, Message, detail, actor,
+            ResponseCode, !string.IsNullOrEmpty(Issuer));
 }
 
 /// <summary>A call to Moyasar's API: the answer, and the steps written to the payment timeline.</summary>
@@ -114,9 +118,25 @@ public static class Log
     {
         try
         {
+            /* A failed step says why, whose side, and the fix (PaymentDiagnosis); the invoice keeps the latest reason. */
+            Diagnosis? d = null;
+            if (!s.Ok)
+            {
+                var cfg = await Plans.ConfigAsync(control, ct);
+                d = PaymentDiagnosis.Explain(s.Message, s.ResponseCode, s.Method, cfg.Mode != "live", s.RealCard, s.Http);
+            }
             await using var c = await control.OpenAsync(ct);
+            if (s.InvoiceId is { } inv)
+            {
+                var q = control.Query(c).Query("control.billing_invoice").Where("invoice_id", inv).WhereNot("status", "paid");
+                if (d is not null)
+                    await q.Clone().UpdateAsync(new Dictionary<string, object?> { ["failure_code"] = d.Code, ["failure_side"] = d.Side, ["failed_at_utc"] = DateTime.UtcNow }, cancellationToken: ct);
+                else if (s.Kind == "customer.completed")
+                    await q.Clone().IncrementAsync("attempts", 1, cancellationToken: ct);
+            }
             await control.Query(c).Query("control.billing_event").InsertAsync(new Dictionary<string, object?>
             {
+                ["diag_code"] = d?.Code, ["diag_side"] = d?.Side, ["response_code"] = Cut(s.ResponseCode, 10),
                 ["invoice_id"] = s.InvoiceId, ["tenant_id"] = s.TenantId, ["at_utc"] = DateTime.UtcNow, ["side"] = s.Side, ["kind"] = Cut(s.Kind, 40), ["ok"] = s.Ok,
                 ["http_status"] = s.Http, ["moyasar_invoice_id"] = Cut(s.MoyasarInvoiceId, 80), ["moyasar_payment_id"] = Cut(s.PaymentId, 80), ["payment_status"] = Cut(s.PaymentStatus, 20),
                 ["payment_method"] = Cut(s.Method, 20), ["card_brand"] = Cut(s.Brand, 30), ["card_masked"] = Cut(s.Masked, 40), ["gateway_reference"] = Cut(s.Reference, 80),
@@ -169,5 +189,16 @@ public static class Log
         atUtc = Utc(r["at_utc"]), side = r["side"], kind = r["kind"], ok = r["ok"], httpStatus = r["http_status"], moyasarInvoiceId = r["moyasar_invoice_id"], paymentId = r["moyasar_payment_id"],
         paymentStatus = r["payment_status"], method = r["payment_method"], brand = r["card_brand"], masked = r["card_masked"], reference = r["gateway_reference"],
         authCode = r["auth_code"], amountH = r["amount_h"], message = r["message"], detail = full ? r["detail"] : null, actor = full ? r["actor"] : null,
+        responseCode = r.TryGetValue("response_code", out var rc) ? rc : null,
+        diagnosis = r.TryGetValue("diag_code", out var dc) && dc is string code ? DiagnosisView(code, full) : null,
     };
+
+    /// <summary>The reason as shown: support sees why and the fix; the business owner sees the plain sentence.</summary>
+    public static object DiagnosisView(string code, bool full)
+    {
+        var d = PaymentDiagnosis.Of(code);
+        return full
+            ? new { d.Code, d.Side, sideName = PaymentDiagnosis.SideName(d.Side), d.Title, d.Why, d.Fix, d.CustomerEn, d.CustomerAr, d.Retry }
+            : new { d.Code, d.Side, d.CustomerEn, d.CustomerAr, d.Retry };
+    }
 }

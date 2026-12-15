@@ -169,7 +169,7 @@ public static class Billing
                 {
                     if (await control.Query(c).Query("control.billing_invoice").Where("moyasar_payment_id", p.Id).WhereNot("invoice_id", invoiceId).ExistsAsync(cancellationToken: ct))
                         return await FailAsync(control, invoiceId, tenantId, by, $"Payment {p.Id} was already used for another invoice.", ct, p);
-                    await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).Where("status", "pending").UpdateAsync(Details(p), cancellationToken: ct);
+                    await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).WhereNot("status", "paid").UpdateAsync(Details(p), cancellationToken: ct);
                 }
                 if (p.Status != "paid")
                     return (p.Status is "failed" ? "failed" : "pending", p.Message ?? $"Payment is {p.Status}.");
@@ -188,7 +188,7 @@ public static class Billing
                 pay = m.Paid ?? (m.PaymentId is null ? null : new MoyasarPayment(m.PaymentId, "paid", m.Amount, m.Currency, null, null, null, null, null, null, null, null, mid, null));
                 if (pay is not null)
                     await using (var c = await control.OpenAsync(ct))
-                        await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).Where("status", "pending").UpdateAsync(Details(pay), cancellationToken: ct);
+                        await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).WhereNot("status", "paid").UpdateAsync(Details(pay), cancellationToken: ct);
             }
         }
         return await ActivateAsync(control, invoiceId, pay?.Id, by, ct);
@@ -222,13 +222,17 @@ public static class Billing
         await using var tx = await c.BeginTransactionAsync(ct);
         var q = control.Query(c);
         var now = DateTime.UtcNow;
-        /* Claim the invoice: only one caller turns pending into paid. */
-        if (await q.Query("control.billing_invoice").Where("invoice_id", invoiceId).Where("status", "pending")
-                .UpdateAsync(new Dictionary<string, object?> { ["status"] = "paid", ["paid_at_utc"] = now, ["moyasar_payment_id"] = paymentId }, tx, cancellationToken: ct) == 0)
+        /* Claim the invoice: only one caller turns it into paid. Moyasar has confirmed the money, so an invoice that was
+           cancelled (a newer checkout replaced it) or expired meanwhile is still honoured: the customer paid it.
+           (Before, only "pending" could be claimed: a late STC Pay or bank page took the money and activated nothing.) */
+        var before = (await q.Query("control.billing_invoice").Where("invoice_id", invoiceId).Select("status").GetAsync<string>(tx, cancellationToken: ct)).FirstOrDefault();
+        if (await q.Query("control.billing_invoice").Where("invoice_id", invoiceId).WhereIn("status", new[] { "pending", "cancelled", "expired", "failed" })
+                .UpdateAsync(new Dictionary<string, object?> { ["status"] = "paid", ["paid_at_utc"] = now, ["moyasar_payment_id"] = paymentId, ["failure_code"] = null, ["failure_side"] = null }, tx, cancellationToken: ct) == 0)
         {
             await tx.RollbackAsync(ct);
             return ("paid", null);
         }
+        var lateNote = before is "pending" or null ? null : $"Paid after the invoice was {before}: check the client did not pay twice (refund the other in Moyasar if so).";
         var inv = (await q.Query("control.billing_invoice").Where("invoice_id", invoiceId).GetAsync(tx, cancellationToken: ct)).Cast<IDictionary<string, object?>>().First();
         var tenantId = Convert.ToInt64(inv["tenant_id"]);
         var t = (await q.Query("control.tenant").Where("tenant_id", tenantId).GetAsync(tx, cancellationToken: ct)).Cast<IDictionary<string, object?>>().First();
@@ -276,7 +280,7 @@ public static class Billing
         await tx.CommitAsync(ct);
         Subscriptions.Forget(tenantId); control.Forget();
         await Log.AddAsync(control, new BillingStep(invoiceId, tenantId, "nazad", "activated", PaymentId: paymentId, PaymentStatus: "paid", AmountH: amount,
-            Message: $"Receipt {receipt}: {plan} {cycle} from {start:yyyy-MM-dd} to {end:yyyy-MM-dd}.", Actor: by), ct);
+            Message: $"Receipt {receipt}: {plan} {cycle} from {start:yyyy-MM-dd} to {end:yyyy-MM-dd}.{(lateNote is null ? "" : " " + lateNote)}", Actor: by), ct);
         return ("paid", null);
     }
 }
