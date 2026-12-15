@@ -89,6 +89,31 @@ public static class AynBillingEndpoints
             return Results.Ok(new { invoice = BillingEndpoints.InvoiceView(inv), steps = rows.Select(r => Log.View(r, true)) });
         });
         /* The payment log: every step on every invoice (and key tests, webhooks that matched nothing), newest first. */
+        /* The payments report: what happened to every payment in the period (paid, processing, failed, cancelled), why
+           the failures failed, whose side, and the fix; by day. Used by Billing → Payments and the Ayn overview. */
+        g.MapGet("/report", async (int? days, ControlStore control, CancellationToken ct) => Results.Ok(await ReportAsync(control, Math.Clamp(days ?? 30, 1, 366), ct)));
+        g.MapGet("/report.csv", async (int? days, ControlStore control, CancellationToken ct) =>
+        {
+            var since = DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 30, 1, 366));
+            await using var c = await control.OpenAsync(ct);
+            var rows = (await control.Query(c).Query("control.billing_invoice").Where("created_at_utc", ">=", since).OrderByDesc("invoice_id").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>();
+            var names = (await control.Query(c).Query("control.tenant").Select("tenant_id", "name").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>()
+                .ToDictionary(r => Convert.ToInt64(r["tenant_id"]), r => r["name"] as string ?? "");
+            const string DQ = "\u0022";
+            string Q(object? v) { var s = Convert.ToString(v, CultureInfo.InvariantCulture) ?? ""; return s.Contains(',') || s.Contains(DQ) || s.Contains('\n') ? DQ + s.Replace(DQ, DQ + DQ) + DQ : s; }
+            var sb = new System.Text.StringBuilder("invoice,receipt,client_id,client,plan,cycle,amount_sar,outcome,attempts,reason,whose_side,quick_fix,method,card,bank_reference,moyasar_payment,created_utc,paid_utc,cancel_reason\n");
+            foreach (var r in rows)
+            {
+                var tid = Convert.ToInt64(r["tenant_id"]);
+                var d = r["failure_code"] is string fc && (string?)r["status"] != "paid" ? PaymentDiagnosis.Of(fc) : null;
+                sb.AppendJoin(',', new[] { Q(r["invoice_id"]), Q(r["receipt_no"]), Q(tid), Q(names.GetValueOrDefault(tid)), Q(r["plan_code"]), Q(r["cycle"]),
+                    Q((Convert.ToInt64(r["amount_h"]) / 100m).ToString("0.00", CultureInfo.InvariantCulture)), Q(BillingEndpoints.Outcome(r)), Q(r["attempts"]),
+                    Q(d?.Title), Q(d is null ? null : PaymentDiagnosis.SideName(d.Side)), Q(d?.Fix), Q(r["payment_method"]), Q(r["card_masked"]), Q(r["gateway_reference"]),
+                    Q(r["moyasar_payment_id"]), Q(r["created_at_utc"]), Q(r["paid_at_utc"]), Q(r["cancel_reason"]) }).Append('\n');
+            }
+            return Results.File(System.Text.Encoding.UTF8.GetPreamble().Concat(System.Text.Encoding.UTF8.GetBytes(sb.ToString())).ToArray(), "text/csv", $"nazad-payments-{DateTime.UtcNow:yyyy-MM-dd}.csv");
+        });
+
         g.MapGet("/events", async (bool? errors, long? tenantId, int? take, ControlStore control, CancellationToken ct) =>
         {
             await using var c = await control.OpenAsync(ct);
@@ -385,5 +410,73 @@ public static class AynBillingEndpoints
         else if (await q.Where("rule_id", id).UpdateAsync(row, cancellationToken: ct) == 0) return Fail(404, "Reminder not found.");
         await control.LogAsync(null, "billing_reminder", $"{b.Kind} {b.Offset} via {string.Join("+", channels)}{(b.Enabled == false ? " (off)" : "")}", u.Username, ct);
         return Results.NoContent();
+    }
+
+    /// <summary>The payments report (see /report).</summary>
+    public static async Task<object> ReportAsync(ControlStore control, int days, CancellationToken ct)
+    {
+        var since = DateTime.UtcNow.AddDays(-days);
+        await using var c = await control.OpenAsync(ct);
+        var inv = (await control.Query(c).Query("control.billing_invoice").Where("created_at_utc", ">=", since).GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>().ToList();
+        var names = (await control.Query(c).Query("control.tenant").Select("tenant_id", "name").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>()
+            .ToDictionary(r => Convert.ToInt64(r["tenant_id"]), r => r["name"] as string ?? "");
+        /* Failures counted once per invoice and reason (a decline shows as Moyasar's answer, the webhook and the
+           customer's screen: one failure, three steps). */
+        var fails = (await control.Query(c).Query("control.billing_event").Where("at_utc", ">=", since).WhereNotNull("diag_code")
+                .Select("invoice_id", "tenant_id", "diag_code", "diag_side", "at_utc").Limit(50000).GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>()
+            .GroupBy(r => (r["invoice_id"], (string)r["diag_code"]!))
+            .Select(g => g.OrderByDescending(r => (DateTime)r["at_utc"]!).First()).ToList();
+
+        object Totals(string outcome)
+        {
+            var list = inv.Where(r => BillingEndpoints.Outcome(r) == outcome).ToList();
+            return new { count = list.Count, amountH = list.Sum(r => Convert.ToInt64(r["amount_h"])) };
+        }
+        var byReason = fails.GroupBy(r => (string)r["diag_code"]!).Select(g =>
+        {
+            var d = PaymentDiagnosis.Of(g.Key);
+            var last = g.OrderByDescending(r => (DateTime)r["at_utc"]!).First();
+            return new
+            {
+                code = g.Key, d.Title, d.Side, sideName = PaymentDiagnosis.SideName(d.Side), d.Why, d.Fix, count = g.Count(),
+                clients = g.Select(r => r["tenant_id"]).Distinct().Count(), lastAtUtc = Log.Utc(last["at_utc"]),
+                lastInvoiceId = last["invoice_id"] is null ? null : Convert.ToInt64(last["invoice_id"]).ToString(CultureInfo.InvariantCulture),
+            };
+        }).OrderByDescending(x => x.count).ToList();
+        var bySide = fails.GroupBy(r => (string?)r["diag_side"] ?? "moyasar")
+            .Select(g => new { side = g.Key, sideName = PaymentDiagnosis.SideName(g.Key), count = g.Count() }).OrderByDescending(x => x.count).ToList();
+        var riyadh = TimeSpan.FromHours(3);
+        var daily = Enumerable.Range(0, Math.Min(days, 90)).Select(i => DateTime.UtcNow.Add(riyadh).Date.AddDays(-i)).Reverse().Select(day =>
+        {
+            var on = inv.Where(r => ((DateTime)r["created_at_utc"]!).Add(riyadh).Date == day).ToList();
+            int N(string o) => on.Count(r => BillingEndpoints.Outcome(r) == o);
+            return new { day = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), paid = N("paid"), processing = N("processing"), failed = N("failed"),
+                cancelled = N("cancelled") + N("expired"), paidH = on.Where(r => BillingEndpoints.Outcome(r) == "paid").Sum(r => Convert.ToInt64(r["amount_h"])) };
+        }).ToList();
+        /* Needs a look now: failed or stuck in processing for more than 30 minutes in the last 3 days. */
+        var attention = inv.Where(r => BillingEndpoints.Outcome(r) is "failed" || (BillingEndpoints.Outcome(r) == "processing" && (DateTime)r["created_at_utc"]! < DateTime.UtcNow.AddMinutes(-30)))
+            .Where(r => (DateTime)r["created_at_utc"]! > DateTime.UtcNow.AddDays(-3))
+            .OrderByDescending(r => r["created_at_utc"]).Take(50)
+            .Select(r =>
+            {
+                var tid = Convert.ToInt64(r["tenant_id"]);
+                var d = r["failure_code"] is string fc ? PaymentDiagnosis.Of(fc) : null;
+                return new
+                {
+                    invoiceId = Convert.ToInt64(r["invoice_id"]).ToString(CultureInfo.InvariantCulture), tenantId = tid.ToString(CultureInfo.InvariantCulture), client = names.GetValueOrDefault(tid),
+                    plan = r["plan_code"], amountH = r["amount_h"], outcome = BillingEndpoints.Outcome(r), attempts = r["attempts"], createdAtUtc = Log.Utc(r["created_at_utc"]),
+                    reason = d?.Title ?? "Waiting for the customer or the bank", side = d?.Side ?? "customer", sideName = PaymentDiagnosis.SideName(d?.Side ?? "customer"),
+                    fix = d?.Fix ?? "Press Check with Moyasar; if still waiting after an hour, contact the client.",
+                };
+            }).ToList();
+        var cfg = await Plans.ConfigAsync(control, ct);
+        return new
+        {
+            days, mode = cfg.Mode, paid = Totals("paid"), processing = Totals("processing"), failed = Totals("failed"), cancelled = Totals("cancelled"), expired = Totals("expired"),
+            successRate = inv.Count == 0 ? (double?)null : Math.Round(100.0 * inv.Count(r => BillingEndpoints.Outcome(r) == "paid") / Math.Max(1, inv.Count(r => BillingEndpoints.Outcome(r) != "cancelled")), 1),
+            byReason, bySide, daily, attention,
+        };
     }
 }

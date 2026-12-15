@@ -155,11 +155,16 @@ public static class BillingEndpoints
 
         var token = Billing.Token();
         long id;
+        List<long> replacedIds = [];
         await using (var c = await control.OpenAsync(ct))
         {
-            /* An earlier unpaid invoice for the same choice is dropped, so only one can be paid. */
+            /* An earlier unpaid invoice is replaced by this one; it says so on its timeline. (If it is paid anyway, e.g. a
+               late STC Pay confirmation, it is still honoured: see ActivateAsync.) */
+            var replaced = (await control.Query(c).Query("control.billing_invoice").Where("tenant_id", t.Id).Where("status", "pending")
+                .Select("invoice_id").GetAsync<long>(cancellationToken: ct)).ToList();
             await control.Query(c).Query("control.billing_invoice").Where("tenant_id", t.Id).Where("status", "pending")
-                .UpdateAsync(new Dictionary<string, object?> { ["status"] = "cancelled" }, cancellationToken: ct);
+                .UpdateAsync(new Dictionary<string, object?> { ["status"] = "cancelled", ["cancel_reason"] = "Replaced by a newer payment attempt" }, cancellationToken: ct);
+            replacedIds = replaced;
             id = await control.Query(c).Query("control.billing_invoice").InsertGetIdAsync<long>(new Dictionary<string, object?>
             {
                 ["tenant_id"] = t.Id, ["plan_code"] = quote.PlanCode, ["cycle"] = cycle, ["list_price_h"] = quote.ListPriceH, ["locked_price_h"] = quote.LockedPriceH,
@@ -173,6 +178,8 @@ public static class BillingEndpoints
             return Results.Ok(new { invoiceId = id.ToString(CultureInfo.InvariantCulture), paid = true, url = (string?)null, quote });
         }
 
+        foreach (var old in replacedIds)
+            await Log.AddAsync(control, new BillingStep(old, t.Id, "nazad", "cancelled", Message: $"Replaced by invoice {id} (the customer started a new payment).", Actor: u.Username), ct);
         var web = ReturnBase(b.ReturnUrl, cfg, ctx);
         var desc = $"Nazad {quote.PlanCode} — {(cycle == "annual" ? "1 year" : "1 month")} · #{id} ({t.Name})";
         if (desc.Length > 255) desc = desc[..255];
@@ -236,9 +243,18 @@ public static class BillingEndpoints
         string? Cut(string? v, int n) => v is null ? null : v.Length <= n ? v : v[..n];
         await Log.AddAsync(control, new BillingStep(invoiceId, t.Id, "customer", "customer." + stage, stage != "failed", PaymentId: pid, PaymentStatus: Cut(b.Status, 20),
             Method: Cut(b.Method, 20), Message: Cut(b.Message, 500), Actor: u.Username), ct);
-        if (pid is null) return Results.Ok(new { status = "pending", error = Cut(b.Message, 300), state = await ViewAsync(control, t.Id, null, ct) });
+        if (pid is null) return Results.Ok(new { status = "pending", error = Cut(b.Message, 300), diagnosis = await CustomerDiagnosisAsync(control, invoiceId, "failed", ct), state = await ViewAsync(control, t.Id, null, ct) });
         var (status, error) = await Billing.SettleAsync(control, config, Client(http), invoiceId, u.Username, ct, pid);
-        return Results.Ok(new { status, error, state = await ViewAsync(control, t.Id, null, ct) });
+        return Results.Ok(new { status, error, diagnosis = await CustomerDiagnosisAsync(control, invoiceId, status, ct), state = await ViewAsync(control, t.Id, null, ct) });
+    }
+
+    /// <summary>The plain reason and what to do, for the business owner, when the payment did not go through.</summary>
+    static async Task<object?> CustomerDiagnosisAsync(ControlStore control, long invoiceId, string status, CancellationToken ct)
+    {
+        if (status == "paid") return null;
+        await using var c = await control.OpenAsync(ct);
+        var code = (await control.Query(c).Query("control.billing_invoice").Where("invoice_id", invoiceId).Select("failure_code").GetAsync<string?>(cancellationToken: ct)).FirstOrDefault();
+        return code is null ? null : Log.DiagnosisView(code, false);
     }
 
     /// <summary>
@@ -349,6 +365,21 @@ public static class BillingEndpoints
         receiptNo = r.TryGetValue("receipt_no", out var rn) && rn is not null ? Convert.ToInt64(rn).ToString(CultureInfo.InvariantCulture) : null,
         mode = V(r, "checkout_mode"), method = V(r, "payment_method"), brand = V(r, "card_brand"), masked = V(r, "card_masked"),
         reference = V(r, "gateway_reference"), authCode = V(r, "auth_code"), feeH = V(r, "fee_h"), lastMessage = V(r, "last_message"),
+        outcome = Outcome(r), attempts = V(r, "attempts"), cancelReason = V(r, "cancel_reason"), failedAtUtc = Log.Utc(V(r, "failed_at_utc")),
+        diagnosis = V(r, "failure_code") is string fc && (string?)r["status"] != "paid" ? Log.DiagnosisView(fc, true) : null,
+    };
+
+    /// <summary>
+    /// What happened to the invoice, in one word: paid · processing (waiting for the customer or the bank) · failed
+    /// (the last try failed; the customer can try again) · cancelled (replaced by a newer try) · expired.
+    /// </summary>
+    public static string Outcome(IDictionary<string, object?> r) => ((string?)r["status"]) switch
+    {
+        "paid" => "paid",
+        "pending" => V(r, "failure_code") is string ? "failed" : "processing",
+        "cancelled" => "cancelled",
+        "expired" => "expired",
+        _ => "failed",
     };
 
     public static async Task Audit(ControlStore control, long tenantId, string kind, string detail, string actor, CancellationToken ct, string? before = null, string? after = null, string? reason = null)
