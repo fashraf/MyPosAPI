@@ -112,8 +112,12 @@ public static class BillingEndpoints
         int? used = null;
         if (db is not null && s.Limits.SalesPerYear is not null && s.Status == "free") { try { used = await Subscriptions.SalesThisYearAsync(db, ct); } catch (Exception) { used = null; } }
         var cfg = await Plans.ConfigAsync(control, ct);
+        bool cancelAtEnd;
+        await using (var c = await control.OpenAsync(ct))
+            cancelAtEnd = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenantId).Select("cancel_at_period_end").GetAsync<bool?>(cancellationToken: ct)).FirstOrDefault() ?? false;
         return new
         {
+            cancelAtPeriodEnd = cancelAtEnd,
             status = s.Status, planCode = s.PlanCode, planNameEn = s.PlanNameEn, planNameAr = s.PlanNameAr, cycle = s.Cycle, startsUtc = s.StartsUtc, endsUtc = s.EndsUtc,
             daysLeft = s.DaysLeft, features = s.Features.OrderBy(f => Array.IndexOf(Plans.All, f)), limits = s.Limits, salesThisYear = used,
             canOpenShift = s.CanOpenShift, graceUntilUtc = s.GraceUntilUtc, warning = SalesWarning(s, used) ?? s.Warning,

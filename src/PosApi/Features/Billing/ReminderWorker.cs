@@ -48,6 +48,8 @@ public sealed class ReminderWorker(IServiceProvider services, ILogger<ReminderWo
             tenants = (await control.Query(c).Query("control.tenant").WhereNotIn("status", new[] { "deleted", "provisioning", "pending" }).GetAsync(cancellationToken: ct))
                 .Cast<IDictionary<string, object?>>().ToList();
         }
+        /* Cancellations set for the end of the paid period whose end has come: those clients move to Free. */
+        try { await Cancellation.FinishDueAsync(control, ct); } catch (Exception) { /* next run */ }
         var infos = (await control.AllAsync(ct)).ToDictionary(t => t.Id);
         var sent = 0;
         var now = DateTime.UtcNow;
@@ -66,7 +68,8 @@ public sealed class ReminderWorker(IServiceProvider services, ILogger<ReminderWo
                     await BillingEndpoints.Audit(control, id, "subscription.trial_ended", $"Trial ended; now on {cfg.FreePlan}", "system", ct);
                     Subscriptions.Forget(id); control.Forget();
                 }
-                if (s.Suspended || rules.Count == 0) continue;
+                /* A client who cancelled (plan ends on its date) gets no renewal reminders. */
+                if (s.Suspended || rules.Count == 0 || t.TryGetValue("cancel_at_period_end", out var cancelFlag) && cancelFlag is true) continue;
                 var vars = new Dictionary<string, string>
                 {
                     ["business"] = (t["name"] as string) ?? "", ["plan"] = s.PlanNameEn, ["plan_ar"] = s.PlanNameAr,
