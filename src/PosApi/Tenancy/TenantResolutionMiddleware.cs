@@ -35,6 +35,15 @@ public sealed class TenantResolutionMiddleware(RequestDelegate next, IOptions<Te
             return;
         }
 
+        /* The terms of use and the cancellation policy are the same for every client and are read before signing in. */
+        if (HttpMethods.IsGet(http.Request.Method) && path.StartsWithSegments("/api/legal"))
+        {
+            TenantContext.Current = null;
+            http.Items["tenant"] = "legal";
+            await next(http);
+            return;
+        }
+
         /* Sign-up creates its own new client, so it needs none to start with. */
         if (HttpMethods.IsPost(http.Request.Method) && path.StartsWithSegments("/api/auth/register"))
         {

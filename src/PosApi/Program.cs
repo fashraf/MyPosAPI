@@ -584,6 +584,8 @@ try
     PosApi.Features.MenuAi.AynMenuEndpoints.MapAynMenuImport(app);
     PosApi.Features.Billing.BillingEndpoints.MapBillingEndpoints(app);
     PosApi.Features.Billing.AynBillingEndpoints.MapAynBilling(app);
+    PosApi.Features.Billing.Cancellation.MapCancellation(app);
+    PosApi.Features.Legal.Legal.MapLegal(app);
     app.MapCustomerEndpoints();
     app.MapFinanceEndpoints();
     app.MapReferenceEndpoints();

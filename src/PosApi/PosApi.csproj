@@ -40,4 +40,8 @@
     <!-- Setup data loaded by the seed command (see Data/Seeding/TenantSeeder.cs) -->
     <None Include="seed\*.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Terms of use v1.0 (Arabic and English): the first version, put in the control database on first use and edited in Ayn after that. -->
+    <EmbeddedResource Include="Features/Legal/Seed/*.md" LogicalName="legal.%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>
