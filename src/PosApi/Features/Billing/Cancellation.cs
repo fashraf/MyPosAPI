@@ -404,7 +404,8 @@ public static class Cancellation
         var status = call.Body?["status"]?.GetValue<string>();
         await Log.AddAsync(control, new BillingStep(invoiceId, tenantId, "moyasar", "refunded", true, call.Http, PaymentId: paymentId, PaymentStatus: status, AmountH: amount,
             Message: $"Refund of {amount / 100m:0.00} SAR sent back to the original payment.", Actor: by), ct);
-        return await Done("refunded", $"Sent back to {r["method"] ?? "the original payment"} {r["masked"]}".Trim() + ".", true);
+        var to = (r["method"] as string) switch { "creditcard" => "the card", "applepay" => "Apple Pay", "stcpay" => "STC Pay", _ => "the original payment" };
+        return await Done("refunded", $"Sent back to {to} {r["masked"]}".Trim() + ".", true);
     }
 
     static async Task<List<object>> RefundsOfAsync(ControlStore control, long cancelId, CancellationToken ct)
