@@ -331,6 +331,7 @@ public static class AuthEndpoints
         var user = await store.FindByIdentifierAsync(connection, identifier, ct);
         if (user is null) return NoAccount();
         if (RejectIfUnusable(user) is { } unusable) return unusable;
+        if (await TooSoon(otp, identifier, "reset", ct) is { } wait) return wait;
         var challenge = await otp.IssueAsync(identifier, "reset", ct, user.Email, user.Phone);
         return Results.Ok(await ChallengeAnswer(challenge, user.Email, ct));
     }
@@ -426,6 +427,7 @@ public static class AuthEndpoints
             return Results.Json(ApiError.Create("wrong_password", "The password is not correct.", "كلمة المرور غير صحيحة."), statusCode: 401);
         }
         if (RejectIfUnusable(user) is { } unusable) return unusable;
+        if (await TooSoon(otp, identifier, "login", ct) is { } wait) return wait;
 
         /* The code is emailed only to the person's own address on record, never to whatever was typed. */
         var challenge = await otp.IssueAsync(identifier, "login", ct, user.Email, user.Phone);
@@ -788,6 +790,19 @@ public static class AuthEndpoints
     /// The answer to "send me a code": the challenge, where it went (masked), and the email result if the mail server
     /// answered within 4 seconds ("sent", or "failed" with the reason; "sending" if it is still on its way).
     /// </summary>
+    /// <summary>429 with the seconds left when a code was sent to this person less than 30 seconds ago.</summary>
+    private static async Task<IResult?> TooSoon(IOtpService otp, string identifier, string purpose, CancellationToken ct)
+    {
+        var seconds = await otp.WaitBeforeNextAsync(identifier, purpose, ct);
+        if (seconds <= 0) return null;
+        return Results.Json(new
+        {
+            code = "otp_wait", retryAfterSeconds = seconds,
+            message = $"A code was just sent. You can ask for a new one in {seconds} seconds.",
+            messageAr = $"أُرسل رمز للتو. يمكنك طلب رمز جديد بعد {seconds} ثانية.",
+        }, statusCode: 429);
+    }
+
     private static async Task<ChallengeReply> ChallengeAnswer(OtpChallenge challenge, string? email, CancellationToken ct = default)
     {
         object? delivery = null;
@@ -799,14 +814,14 @@ public static class AuthEndpoints
                 : r is null ? new { status = "skipped", error = (string?)"No email was sent for this code." }
                 : new { status = r.Ok ? "sent" : "failed", error = r.Ok ? null : r.Error };
         }
-        return new ChallengeReply(challenge.ChallengeId, challenge.ExpiresAtUtc, challenge.IsDevCode, Mask(email), delivery);
+        return new ChallengeReply(challenge.ChallengeId, challenge.ExpiresAtUtc, challenge.IsDevCode, Mask(email), delivery, OtpService.ResendSeconds);
     }
 
     private static IResult NoAccount() => Results.Json(ApiError.Create("account_not_found",
         "No account uses that email or mobile number. Check it, or ask your administrator to add you.",
         "لا يوجد حساب بهذا البريد أو رقم الجوال. تحقق منه، أو اطلب من المسؤول إضافتك."), statusCode: 404);
 
-    private sealed record ChallengeReply(string challengeId, DateTime expiresAtUtc, bool devMode, string? sentTo, object? delivery);
+    private sealed record ChallengeReply(string challengeId, DateTime expiresAtUtc, bool devMode, string? sentTo, object? delivery, int resendAfterSeconds);
 
     /// <summary>"khalid@najd.sa" → "kh•••@najd.sa".</summary>
     private static string? Mask(string? email)
