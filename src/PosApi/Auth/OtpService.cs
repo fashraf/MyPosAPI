@@ -18,6 +18,9 @@ public interface IOtpService
     /// <summary>Creates a code. When emailTo is given (a known person's own address) the code is emailed to them.</summary>
     Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null, string? smsTo = null);
     Task<OtpResult> VerifyAsync(string challengeId, string code, CancellationToken ct);
+
+    /// <summary>Seconds before another code may be sent to this person for this purpose (0 = now). See <see cref="OtpService.ResendSeconds"/>.</summary>
+    Task<int> WaitBeforeNextAsync(string identifier, string purpose, CancellationToken ct);
 }
 
 /// <summary>
@@ -59,6 +62,24 @@ public sealed class OtpService : IOtpService
     /* For now (no SMS/e-mail sender yet) the fixed code is allowed in every environment when switched on.
        Remove Auth:UseFixedDevOtp once a sender is connected: with it, knowing someone's email is enough to sign in. */
     private bool UseDevCode => _options.UseFixedDevOtp;
+
+    /// <summary>
+    /// One code every 30 seconds per person and purpose: "Resend code" counts down on screen, and the server holds the
+    /// same rule, so a script or a double tap cannot fill someone's inbox. Not applied to the fixed test code.
+    /// </summary>
+    public const int ResendSeconds = 30;
+
+    public async Task<int> WaitBeforeNextAsync(string identifier, string purpose, CancellationToken ct)
+    {
+        if (UseDevCode) return 0;
+        await using var connection = await _db.OpenAsync(ct);
+        var last = await connection.ExecuteScalarAsync<DateTime?>(new CommandDefinition(
+            "SELECT MAX(created_at_utc) FROM core.otp_challenge WHERE identifier = @Identifier AND purpose = @Purpose",
+            new { Identifier = identifier, Purpose = purpose }, cancellationToken: ct));
+        if (last is null) return 0;
+        var left = ResendSeconds - (DateTime.UtcNow - DateTime.SpecifyKind(last.Value, DateTimeKind.Utc)).TotalSeconds;
+        return left > 0 ? (int)Math.Ceiling(left) : 0;
+    }
 
     public async Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null, string? smsTo = null)
     {
