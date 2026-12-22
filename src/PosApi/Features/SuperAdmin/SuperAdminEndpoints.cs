@@ -19,7 +19,9 @@ public static partial class SuperAdminEndpoints
 {
     public const string Role = "super_admin";
     private static readonly HashSet<string> Reserved = new(StringComparer.OrdinalIgnoreCase)
-        { "admin", "www", "api", "app", "mail", "staging", "status", "possa", "support", "help", "docs" };
+        { "admin", "www", "api", "app", "mail", "staging", "status", "possa", "support", "help", "docs",
+          /* Platform addresses (pos.nazaad.com, admin., api., db., ayn.): never a client's. */
+          "pos", "db", "ayn", "smtp", "ftp", "cdn", "static", "assets", "backup", "backups", "health", "login", "register", "billing", "pay" };
 
     [GeneratedRegex(@"^[a-z][a-z0-9-]{1,38}[a-z0-9]\z")] private static partial Regex SlugRule();
 
