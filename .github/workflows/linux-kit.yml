@@ -1,0 +1,71 @@
+name: Linux kit
+# Runs the Linux deploy kit end to end on a clean Ubuntu machine whenever it changes: setup → first release of the
+# API, POSMAIN and Ayn → first-time SaaS setup → the three addresses through nginx → backup → restore →
+# a second release (backup + migrations) → rollback. Nothing here touches a real server.
+on:
+  pull_request:
+    paths: ["deploy/compose.yml", "deploy/ayn.conf", "deploy/bin/**", "Dockerfile", ".github/workflows/linux-kit.yml"]
+  workflow_dispatch:
+permissions: { contents: read }
+jobs:
+  kit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env: { MYPOS_ROOT: /opt/mypos, E: production }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: "${{ github.repository_owner }}/MyPOSFO", ref: develop, path: fo }
+      - name: shellcheck
+        run: sudo apt-get install -y -qq shellcheck >/dev/null && shellcheck -x -e SC1091 deploy/bin/*.sh
+      - name: Build the images (API from this branch, POSMAIN from develop)
+        run: |
+          docker build -q -t ghcr.io/fashraf/mypos-api:t1 .
+          docker tag ghcr.io/fashraf/mypos-api:t1 ghcr.io/fashraf/mypos-api:t2
+          docker build -q --build-arg VITE_DATA_SOURCE=hybrid -t ghcr.io/fashraf/mypos-web:t1 fo
+          docker run --rm --entrypoint /usr/lib/postgresql/16/bin/pg_dump ghcr.io/fashraf/mypos-api:t1 --version
+      - name: setup.sh
+        run: sudo SKIP_FIREWALL=1 bash deploy/bin/setup.sh $E --pos dashboard.kit.test --api api.kit.test --ayn ayn.kit.test --root kit.test --no-https
+      - name: First release (API, POSMAIN, Ayn)
+        run: |
+          sudo mkdir -p $MYPOS_ROOT/$E/ayn/releases/a1 && echo '<!doctype html><title>Ayn</title><div id=root>Ayn a1</div>' | sudo tee $MYPOS_ROOT/$E/ayn/releases/a1/index.html >/dev/null
+          sudo NO_PULL=1 $MYPOS_ROOT/bin/deploy.sh $E api=t1 web=t1 ayn=a1
+      - name: saas-init.sh (main client + Ayn account)
+        run: sudo $MYPOS_ROOT/bin/saas-init.sh $E owner@kit.test "Kit Cafe" | tee init.log; grep -qi "password" init.log
+      - name: The three addresses through nginx
+        run: |
+          set -x
+          curl -fsS -H "Host: dashboard.kit.test" http://127.0.0.1/ | grep -qi "<html"
+          curl -fsS -H "Host: dashboard.kit.test" http://127.0.0.1/health | grep -q ok
+          curl -fsS -H "Host: api.kit.test" http://127.0.0.1/health/db | grep -qi ok
+          curl -fsS -H "Host: ayn.kit.test" http://127.0.0.1/ | grep -q "Ayn a1"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: ayn.kit.test' http://127.0.0.1/api/sa/backups)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: pos1.kit.test' http://127.0.0.1/)" = 200
+          ! curl -fsS -m 3 http://127.0.0.1:5432 2>/dev/null
+          sudo ss -tlnp | grep -E ':(5432|8080|5101|8090)\b' | grep -v 127.0.0.1 && exit 1 || true
+      - name: backup.sh and restore.sh
+        run: |
+          sudo $MYPOS_ROOT/bin/backup.sh $E kit
+          set_dir=$(sudo ls -1t $MYPOS_ROOT/$E/backups | head -1); sudo ls -l $MYPOS_ROOT/$E/backups/$set_dir
+          sudo test -s $MYPOS_ROOT/$E/backups/$set_dir/mypos_control.dump
+          sudo test -s $MYPOS_ROOT/$E/backups/$set_dir/posmain.dump
+          sudo $MYPOS_ROOT/bin/restore.sh $E "$set_dir" posmain
+          for i in $(seq 1 30); do curl -fsS -H "Host: api.kit.test" http://127.0.0.1/health/db >/dev/null && break; sleep 2; done
+          curl -fsS -H "Host: api.kit.test" http://127.0.0.1/health/db | grep -qi ok
+      - name: Second release (backup + migrations), then rollback
+        run: |
+          sudo mkdir -p $MYPOS_ROOT/$E/ayn/releases/a2 && echo '<!doctype html><div>Ayn a2</div>' | sudo tee $MYPOS_ROOT/$E/ayn/releases/a2/index.html >/dev/null
+          sudo NO_PULL=1 $MYPOS_ROOT/bin/deploy.sh $E api=t2 ayn=a2
+          curl -fsS -H "Host: ayn.kit.test" http://127.0.0.1/ | grep -q "Ayn a2"
+          sudo ls -1 $MYPOS_ROOT/$E/backups | grep -q pre-t2
+          sudo $MYPOS_ROOT/bin/rollback.sh $E
+          curl -fsS -H "Host: ayn.kit.test" http://127.0.0.1/ | grep -q "Ayn a1"
+          grep -q "API_TAG=t1" <(sudo cat $MYPOS_ROOT/$E/.env)
+      - name: setup.sh again keeps the secrets
+        run: |
+          before=$(sudo grep -E '^(DB_PASSWORD|SECRETS_KEY)=' $MYPOS_ROOT/$E/.env | md5sum)
+          sudo SKIP_FIREWALL=1 bash deploy/bin/setup.sh $E --pos dashboard.kit.test --api api.kit.test --ayn ayn.kit.test --root kit.test --no-https >/dev/null
+          test "$before" = "$(sudo grep -E '^(DB_PASSWORD|SECRETS_KEY)=' $MYPOS_ROOT/$E/.env | md5sum)"
+      - name: Logs
+        if: failure()
+        run: sudo docker compose --project-directory $MYPOS_ROOT/$E -f $MYPOS_ROOT/$E/compose.yml --env-file $MYPOS_ROOT/$E/.env logs --tail 120

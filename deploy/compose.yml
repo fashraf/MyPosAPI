@@ -1,37 +1,55 @@
-# One environment (staging or production) of MyPOS on any Linux server with Docker.
-# The server only needs: Docker, this file, a .env next to it, and the scripts in /opt/mypos/bin.
-# Nothing here mentions an IP address: moving servers = run setup on the new box + change DEPLOY_HOST in GitHub.
+# One environment (staging or production) of Nazad on a Linux server with Docker: PostgreSQL, the API, POSMAIN, Ayn.
+# Everything listens on 127.0.0.1 only; the server's nginx is the public door (HTTPS, one address per app):
+#   POS_HOST (+ *.ROOT_DOMAIN for clients) → web   API_HOST → api   AYN_HOST → ayn
+# Nothing here names a server or an address: moving = setup.sh on the new server + DEPLOY_HOST_<ENV> in GitHub.
 name: mypos-${ENV_NAME}
 
 services:
   db:
-    image: ${DB_IMAGE:-mcr.microsoft.com/mssql/server:2022-latest}
+    image: postgres:16-alpine
     environment:
-      ACCEPT_EULA: "Y"
-      MSSQL_PID: Express
-      MSSQL_SA_PASSWORD: ${DB_SA_PASSWORD}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${CONTROL_DB}
       TZ: Asia/Riyadh
     volumes:
-      - dbdata:/var/opt/mssql
+      - pgdata:/var/lib/postgresql/data
       - ./backups:/backups
     restart: unless-stopped
+    shm_size: 256mb
     healthcheck:
-      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' -b -o /dev/null"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${CONTROL_DB}"]
+      interval: 5s
       timeout: 5s
       retries: 30
-      start_period: 30s
 
   api:
     image: ${API_IMAGE}:${API_TAG}
     environment:
       ASPNETCORE_ENVIRONMENT: ${ASPNET_ENV:-Production}
       ASPNETCORE_URLS: http://+:8080
-      ConnectionStrings__PosMain: "Server=db;Database=${DB_NAME};User Id=${APP_DB_USER};Password=${APP_DB_PASSWORD};TrustServerCertificate=true;Encrypt=true;Application Name=MyPosApi"
-      Jwt__SigningKey: ${JWT_SIGNING_KEY}
-      Cors__AllowedOrigins__0: ${PUBLIC_URL}
       APP_VERSION: ${API_TAG}
+      Database__Provider: postgres
+      Tenancy__Mode: multi
+      Tenancy__RootDomain: ${ROOT_DOMAIN}
+      Tenancy__AdminHost: ${AYN_HOST}
+      Tenancy__FallbackSlug: main
+      ConnectionStrings__Control: "Host=db;Port=5432;Database=${CONTROL_DB};Username=postgres;Password=${DB_PASSWORD}"
+      Secrets__Key: ${SECRETS_KEY}
+      Jwt__SigningKey: ${JWT_SIGNING_KEY}
+      App__PublicUrl: https://${POS_HOST}
+      Cors__AllowedOrigins__0: https://${POS_HOST}
+      Cors__AllowedOrigins__1: https://${AYN_HOST}
+      Cors__AllowedOrigins__2: https://${API_HOST}
+      Auth__LoginMode: TwoStep
+      Auth__UseFixedDevOtp: "false"
+      Auth__OtpValidMinutes: "10"
+      RateLimiting__AuthPermitLimit: ${AUTH_PERMIT_LIMIT:-10}
+      Backup__PgBin: /usr/lib/postgresql/16/bin
       TZ: Asia/Riyadh
+    volumes:
+      - ./backups-offsite:/backups-offsite
+    ports:
+      - "127.0.0.1:${API_PORT:-5101}:8080"
     depends_on:
       db:
         condition: service_healthy
@@ -40,8 +58,17 @@ services:
   web:
     image: ${WEB_IMAGE}:${WEB_TAG}
     ports:
-      - "${WEB_PORT}:80"
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
+    restart: unless-stopped
+
+  ayn:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./ayn:/srv/ayn:ro
+      - ./ayn.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:${AYN_PORT:-8090}:80"
     restart: unless-stopped
 
 volumes:
-  dbdata:
+  pgdata:
