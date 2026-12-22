@@ -230,6 +230,7 @@ try
     /* Email (Resend): the key lives only in the server's appsettings.Production.json (Email:ApiKey, Email:From). */
     builder.Services.Configure<PosApi.Features.Notifications.EmailOptions>(builder.Configuration.GetSection("Email"));
     builder.Services.AddHttpClient("resend", c => c.Timeout = TimeSpan.FromSeconds(15));
+    builder.Services.AddHttpClient("backup");
     builder.Services.AddScoped<PosApi.Features.Notifications.MessagingStore>();
     builder.Services.AddScoped<PosApi.Features.Notifications.Notifier>();
     builder.Services.AddScoped<ICurrentUser, CurrentUser>();
@@ -248,6 +249,9 @@ try
     builder.Services.AddHostedService<PosApi.Features.Zatca.ZatcaWorker>();   // sends and retries ZATCA documents for every client
     builder.Services.AddScoped<PosApi.Features.Reports.PlatformReport>();
     builder.Services.AddScoped<PosApi.Features.Reports.ReportRunner>();
+    builder.Services.AddScoped<PosApi.Features.Backups.BackupRunner>();
+    builder.Services.AddScoped<PosApi.Features.Backups.BackupSummary>();
+    builder.Services.AddHostedService<PosApi.Features.Backups.BackupScheduler>();   // Ayn's off-server backups and their daily summary
     builder.Services.AddHostedService<PosApi.Features.Reports.ReportScheduler>();   // Ayn's scheduled platform report emails
     builder.Services.AddHostedService<PosApi.Features.MenuAi.MenuWorker>();
     builder.Services.AddHostedService<PosApi.Features.Billing.BillingLaunch>();   // once: new plans, default reminders, existing clients
@@ -578,6 +582,7 @@ try
     PosApi.Observability.ObservabilityEndpoints.MapObservabilityEndpoints(app);
     PosApi.Observability.AynEndpoints.MapAynEndpoints(app);
     PosApi.Features.Reports.ReportEndpoints.MapReportEndpoints(app);
+    PosApi.Features.Backups.BackupEndpoints.MapBackupEndpoints(app);
     PosApi.Features.Settings.PlatformSettings.MapPlatformSettings(app);
     PosApi.Features.Catalog.MenuImport.MapMenuImport(app);
     PosApi.Features.MenuAi.MenuImportEndpoints.MapMenuAiImport(app);
