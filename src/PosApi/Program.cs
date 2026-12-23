@@ -243,6 +243,7 @@ try
     builder.Services.AddSingleton<PosApi.Observability.ErrorLog>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PosApi.Observability.ErrorLog>());
     builder.Services.AddSingleton<PosApi.Observability.ServerSampler>();
+    builder.Services.AddSingleton<PosApi.Observability.ServerInfo>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PosApi.Observability.ServerSampler>());
     builder.Services.AddSingleton<PosApi.Features.Zatca.ZatcaClient>();
     builder.Services.AddSingleton<PosApi.Features.Zatca.ZatcaService>();
