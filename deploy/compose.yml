@@ -14,6 +14,9 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./backups:/backups
+    # This server only (127.0.0.1): reachable from your PC through an SSH tunnel (DBeaver / pgAdmin), never from the internet.
+    ports:
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
     restart: unless-stopped
     shm_size: 256mb
     healthcheck:

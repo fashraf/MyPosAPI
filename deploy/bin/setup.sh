@@ -38,7 +38,7 @@ mkdir -p "$base/backups" "$base/backups-offsite" "$base/ayn/releases" "$ROOT/bin
 chmod 700 "$base/backups"
 rnd() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1" || true; }
 if [[ ! -f "$base/.env" ]]; then
-  ports=(8080 5101 8090); [[ "$e" == staging ]] && ports=(8081 5201 8091)
+  ports=(8080 5101 8090 5432); [[ "$e" == staging ]] && ports=(8081 5201 8091 5433)
   aspnet=Production; limit=10; [[ "$e" == staging ]] && { aspnet=Staging; limit=60; }
   umask 077
   cat > "$base/.env" <<ENV
@@ -51,6 +51,7 @@ ROOT_DOMAIN=$root
 WEB_PORT=${ports[0]}
 API_PORT=${ports[1]}
 AYN_PORT=${ports[2]}
+DB_PORT=${ports[3]}
 WEB_IMAGE=ghcr.io/fashraf/mypos-web
 WEB_TAG=none
 API_IMAGE=ghcr.io/fashraf/mypos-api
