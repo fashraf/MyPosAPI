@@ -43,6 +43,7 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: pos1.kit.test' http://127.0.0.1/)" = 200
           ! curl -fsS -m 3 http://127.0.0.1:5432 2>/dev/null
           sudo ss -tlnp | grep -E ':(5432|8080|5101|8090)\b' | grep -v 127.0.0.1 && exit 1 || true
+          pg_isready -h 127.0.0.1 -p 5432 || sudo apt-get install -y -qq postgresql-client >/dev/null; pg_isready -h 127.0.0.1 -p 5432
       - name: backup.sh and restore.sh
         run: |
           sudo $MYPOS_ROOT/bin/backup.sh $E kit
