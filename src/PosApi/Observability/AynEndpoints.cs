@@ -74,6 +74,7 @@ public static class AynEndpoints
         g.MapGet("/support/issues", IssuesAsync);
         g.MapGet("/find", FindAsync);
         g.MapGet("/pulse", PulseAsync);
+        g.MapGet("/server/details", (ServerInfo info, CancellationToken ct) => info.ReadAsync(ct));
         g.MapGet("/today", TodayAsync);
         g.MapGet("/devices/health", (ControlStore c, long? clientId, int? days, CancellationToken ct) => PosApi.Features.Devices.DeviceHealthEndpoints.ListAsync(c, clientId, days, ct));
         g.MapPost("/devices/{clientId:long}/{deviceId}/ping", (long clientId, string deviceId, ControlStore c, CancellationToken ct) => PosApi.Features.Devices.DeviceHealthEndpoints.PingAsync(clientId, deviceId, c, ct));

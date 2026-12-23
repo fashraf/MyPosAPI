@@ -51,6 +51,7 @@ services:
       TZ: Asia/Riyadh
     volumes:
       - ./backups-offsite:/backups-offsite
+      - /etc/os-release:/host/os-release:ro   # the host's OS name for Ayn → This server
     ports:
       - "127.0.0.1:${API_PORT:-5101}:8080"
     depends_on:
