@@ -196,7 +196,8 @@ public static class AuthEndpoints
         return Results.Ok(new
         {
             challengeId = requestId, expiresAtUtc = expires, devMode = false, sentTo = Mask(email),
-            delivery = new { status = sent.Ok ? "sent" : "failed", error = sent.Ok ? null : sent.Error },
+            /* The reason stays in Ayn (Messages, audit): people signing in only see that it failed. */
+            delivery = new { status = sent.Ok ? "sent" : "failed", error = (string?)null },
         });
     }
 
@@ -811,8 +812,8 @@ public static class AuthEndpoints
             var finished = await Task.WhenAny(d, Task.Delay(TimeSpan.FromSeconds(4), ct)) == d;
             var r = finished ? await d : null;
             delivery = !finished ? new { status = "sending", error = (string?)null }
-                : r is null ? new { status = "skipped", error = (string?)"No email was sent for this code." }
-                : new { status = r.Ok ? "sent" : "failed", error = r.Ok ? null : r.Error };
+                : r is null ? new { status = "skipped", error = (string?)null }
+                : new { status = r.Ok ? "sent" : "failed", error = (string?)null };   // reason: Ayn → Messages only
         }
         return new ChallengeReply(challenge.ChallengeId, challenge.ExpiresAtUtc, challenge.IsDevCode, Mask(email), delivery, OtpService.ResendSeconds);
     }
