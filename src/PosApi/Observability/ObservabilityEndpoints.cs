@@ -313,7 +313,7 @@ public static partial class ObservabilityEndpoints
             .WhereNotIn("api_path", new[] { "/api/auth/refresh", "/api/devices/health", "/api/telemetry", "/api/auth/logout" })
             .WhereNot(w => w.Where("api_path", "/api/auth/login").Where("action", "LOGIN"))
             .WhereNot(w => w.Where("status_code", 405))
-            .Select("username", "role_id", "action", "module", "entity_type", "entity_id", "current_page", "result", "error_message", "ip_address", "occurred_at_utc", "api_path")
+            .Select("username", "role_id", "action", "module", "entity_type", "entity_id", "current_page", "result", "error_message", "ip_address", "occurred_at_utc", "api_path", "user_agent")
             .OrderByDesc("audit_id").Limit(limit), ct), ct);
         var items = ok.SelectMany(x => x.Value.Select(a => new
         {
@@ -321,6 +321,7 @@ public static partial class ObservabilityEndpoints
             role = a["role_id"] as string, action = (string)a["action"]!, module = (string)a["module"]!, entity = a["entity_type"] as string, entityId = a["entity_id"] as string,
             page = a["current_page"] as string, result = (string)a["result"]!, error = a["error_message"] as string, ip = a["ip_address"] as string,
             what = Describe((string)a["action"]!, (string)a["module"]!, a["api_path"] as string, a["entity_id"] as string, (string)a["result"]!),
+            source = RequestChannel.Of(a["user_agent"] as string).Source, device = RequestChannel.Of(a["user_agent"] as string).Device, appVersion = RequestChannel.Of(a["user_agent"] as string).AppVersion,
         })).OrderByDescending(x => x.at).Take(limit);
         return Results.Ok(new { items, unreachable = failed });
     }
