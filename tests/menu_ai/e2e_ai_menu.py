@@ -8,6 +8,8 @@ untouched AI output, idempotent confirm, Excel/manual through the same path (not
 limit, parallel uploads cannot pass the allowance, client isolation, Ayn dashboard/detail/on-behalf, and menu deletion
 (open kitchen order blocks it, emailed OTP hashed and single-use, archived not erased, audited without the code).
 Needs: Postgres, the API on :5301, the SMTP sink on :1025 writing /tmp/mailsink."""
+import sys as _s, os as _o; _s.path.insert(0, _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), '..'))
+from ayn_login import ayn_token
 import base64, glob, json, os, re, subprocess, sys, threading, time, urllib.request, uuid, concurrent.futures
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -77,7 +79,7 @@ def jpeg(): return base64.b64encode(bytes.fromhex("ffd8ffe000104a464946000101") 
 PDF = base64.b64encode(b"%PDF-1.4\n1 0 obj<</Type /Catalog /Pages 2 0 R>>endobj\n2 0 obj<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2>>endobj\n"
                        b"3 0 obj<</Type /Page /Parent 2 0 R>>endobj\n4 0 obj<</Type /Page /Parent 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF").decode()
 
-s, a = call("POST", "/api/sa/auth/login", {"email": "admin@possa.local", "password": "Script@2026", "otp": "1234"}); at = a["accessToken"]
+s, a = (200, {"accessToken": ayn_token(API, "admin@possa.local", "Script@2026")}); at = a["accessToken"]
 ct = login("khalid@najd.sa")
 POS1 = "CLIENT_POS1"
 KEY = "sk-ant-test-" + "x" * 30 + "WXYZ"

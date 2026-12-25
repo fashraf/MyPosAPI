@@ -6,6 +6,8 @@
 
 Run: API on :5301 started with SMS_MSEGAT_URL=http://127.0.0.1:5391/gw/sendsms.php, then python3 tests/sms/e2e_sms.py
 """
+import sys as _s, os as _o; _s.path.insert(0, _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), '..'))
+from ayn_login import ayn_token
 import json, threading, time, random, urllib.request, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -41,7 +43,7 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  → {detail}"))
     fails += 0 if ok else 1
 
-s, login = call("POST", "/api/sa/auth/login", {"email": "admin@possa.local", "password": "Script@2026", "otp": "1234"})
+s, login = (200, {"accessToken": ayn_token(API, "admin@possa.local", "Script@2026")})
 tok = login.get("accessToken") or login.get("token")
 check("ayn sign-in", s == 200 and tok, login)
 

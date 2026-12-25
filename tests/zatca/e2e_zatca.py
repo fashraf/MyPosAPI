@@ -10,6 +10,8 @@ test invoice, signed phase 2 QR on a sale, reporting, B2B clearance, return and 
 (retry, then manual send), ZATCA rejecting (manual resend), an unconnected branch (phase 1 QR), the log (no secrets),
 and Ayn acting for the client. Prints PASS/FAIL per check and exits non-zero on any failure.
 """
+import sys as _s, os as _o; _s.path.insert(0, _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), '..'))
+from ayn_login import ayn_token
 import base64, json, os, sys, time, uuid, urllib.request, urllib.error
 
 API = os.environ.get("API", "http://127.0.0.1:5301")
@@ -233,7 +235,7 @@ def main():
     check("emulator: ZATCA SDK found no errors in any document we sent", not sdk_errors, sdk_errors[:3])
 
     # Ayn acting for the client.
-    s, ar = call("POST", "/api/sa/auth/login", {"email": os.environ.get("AYN_USER", "admin@possa.local"), "password": os.environ.get("AYN_PASS", "Script@2026"), "otp": "1234"})
+    s, ar = 200, {"accessToken": ayn_token(API, os.environ.get("AYN_USER", "admin@possa.local"), os.environ.get("AYN_PASS", "Script@2026"))}
     atoken = (ar or {}).get("accessToken") or (ar or {}).get("token")
     if check("Ayn admin signs in", atoken, ar):
         s, fleet = call("GET", "/api/sa/zatca/clients", token=atoken)

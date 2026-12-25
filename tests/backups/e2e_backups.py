@@ -10,6 +10,8 @@ Off-server backups (Ayn → Administrator → Backups), end to end:
 Needs: the API on :5301 (multi-client, PostgreSQL), psql as postgres, pip packages moto[server], aiosmtpd, boto3,
 cryptography. Starts its own S3 store (moto, :5555) and mail sink (:2525).
 """
+import sys as _s, os as _o; _s.path.insert(0, _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), '..'))
+from ayn_login import ayn_token
 import glob, json, os, shutil, subprocess, sys, tempfile, time, urllib.request
 from datetime import datetime, timezone
 
@@ -58,12 +60,13 @@ def mail_with(text, since=()):
 
 try:
     # -------------------------------------------------------------- sign in
-    s, login = call("POST", "/api/sa/auth/login", {"email": "admin@possa.local", "password": "Script@2026", "otp": "1234"})
-    if s != 200 and os.environ.get("ADMIN_FIRST_PASSWORD"):
-        s, login = call("POST", "/api/sa/auth/login", {"email": "admin@possa.local", "password": os.environ["ADMIN_FIRST_PASSWORD"], "otp": "1234"})
-        tok0 = login.get("accessToken") or login.get("token")
+    try:
+        s, login = 200, {"accessToken": ayn_token(API, "admin@possa.local", "Script@2026")}
+    except RuntimeError:
+        if not os.environ.get("ADMIN_FIRST_PASSWORD"): raise
+        tok0 = ayn_token(API, "admin@possa.local", os.environ["ADMIN_FIRST_PASSWORD"])
         call("POST", "/api/sa/me/password", {"current": os.environ["ADMIN_FIRST_PASSWORD"], "next": "Script@2026"}, tok0)
-        s, login = call("POST", "/api/sa/auth/login", {"email": "admin@possa.local", "password": "Script@2026", "otp": "1234"})
+        s, login = 200, {"accessToken": ayn_token(API, "admin@possa.local", "Script@2026")}
     tok = login.get("accessToken") or login.get("token")
     check("Ayn sign-in", s == 200 and tok, login)
     s, _ = call("GET", "/api/sa/backups")

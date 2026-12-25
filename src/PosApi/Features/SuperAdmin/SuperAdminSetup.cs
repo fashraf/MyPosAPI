@@ -28,6 +28,18 @@ public static class SuperAdminSetup
         return 0;
     }
 
+    /// <summary>"--reset-admin-2fa email": the administrator's next sign-in shows a new authenticator QR code (lost phone).</summary>
+    public static async Task<int> ResetTwoFactorAsync(IConfiguration config, string email, CancellationToken ct = default)
+    {
+        var provider = DatabaseProviders.Resolve(config[$"{PosApi.Data.DatabaseOptions.Section}:Provider"]);
+        var store = new ControlStore(provider, config, Options.Create(config.GetSection(TenancyOptions.Section).Get<TenancyOptions>() ?? new TenancyOptions()));
+        await using var c = await store.OpenAsync(ct);
+        var n = await store.Query(c).Query("control.admin_user").WhereRaw("LOWER(email) = ?", email.Trim().ToLowerInvariant()).UpdateAsync(
+            new Dictionary<string, object?> { ["totp_enabled"] = false, ["totp_secret"] = null, ["totp_last_step"] = null, ["recovery_codes"] = null });
+        Console.WriteLine(n == 0 ? $"No administrator {email}." : $"Authenticator reset for {email}: the next sign-in shows a new QR code.");
+        return n == 0 ? 1 : 0;
+    }
+
     /// <summary>
     /// "--register-main slug name": list this environment's own database (ConnectionStrings:PosMain) as a client, so it
     /// shows in POSSA and keeps serving at the server's IP (Tenancy:FallbackSlug). Does nothing if the slug exists.
