@@ -45,6 +45,15 @@ public sealed class AuthOptions
 
     public string FixedDevOtp { get; init; } = "1234";
 
+    /// <summary>
+    /// The QA suite's own accounts (staging; comma-separated exact addresses, e.g. the demo owner, cashier and kitchen): their sign-in code is the fixed <see cref="QaOtp"/> instead of an email,
+    /// so the automated checks can sign in. Only this one address, only when both are set, never in Production
+    /// (Program.cs refuses to start). The code lives in the server's secrets and in GitHub's QA_OTP_CODE; the password
+    /// is still checked first.
+    /// </summary>
+    public string? QaEmail { get; init; }
+    public string? QaOtp { get; init; }
+
     /// <summary>"Remember me": how long a remembered session lasts without use. Every refresh renews it, so a device
     /// in daily use stays signed in until the person signs out.</summary>
     public int RememberMeDays { get; init; } = 180;

@@ -63,6 +63,12 @@ public sealed class OtpService : IOtpService
        Remove Auth:UseFixedDevOtp once a sender is connected: with it, knowing someone's email is enough to sign in. */
     private bool UseDevCode => _options.UseFixedDevOtp;
 
+    /// <summary>The QA suite's accounts (AuthOptions.QaEmail, comma-separated): fixed code, nothing emailed. Exact address match.</summary>
+    private bool IsQa(string identifier, string? emailTo) =>
+        !string.IsNullOrWhiteSpace(_options.QaEmail) && !string.IsNullOrWhiteSpace(_options.QaOtp) && !_environment.IsProduction()
+        && _options.QaEmail.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(q => string.Equals(identifier, q, StringComparison.OrdinalIgnoreCase) || string.Equals(emailTo, q, StringComparison.OrdinalIgnoreCase));
+
     /// <summary>
     /// One code every 30 seconds per person and purpose: "Resend code" counts down on screen, and the server holds the
     /// same rule, so a script or a double tap cannot fill someone's inbox. Not applied to the fixed test code.
@@ -71,7 +77,7 @@ public sealed class OtpService : IOtpService
 
     public async Task<int> WaitBeforeNextAsync(string identifier, string purpose, CancellationToken ct)
     {
-        if (UseDevCode) return 0;
+        if (UseDevCode || IsQa(identifier, null)) return 0;
         await using var connection = await _db.OpenAsync(ct);
         var last = await connection.ExecuteScalarAsync<DateTime?>(new CommandDefinition(
             "SELECT MAX(created_at_utc) FROM core.otp_challenge WHERE identifier = @Identifier AND purpose = @Purpose",
@@ -83,7 +89,8 @@ public sealed class OtpService : IOtpService
 
     public async Task<OtpChallenge> IssueAsync(string identifier, string purpose, CancellationToken ct, string? emailTo = null, string? smsTo = null)
     {
-        var code = UseDevCode ? _options.FixedDevOtp : GenerateCode(_options.OtpLength);
+        var qa = IsQa(identifier, emailTo);
+        var code = UseDevCode ? _options.FixedDevOtp : qa ? _options.QaOtp! : GenerateCode(_options.OtpLength);
         Task<PosApi.Features.Notifications.SendResult?>? delivery = null;
         var (hash, salt) = _hasher.Hash(code);
 
@@ -116,6 +123,10 @@ public sealed class OtpService : IOtpService
             _logger.LogWarning(
                 "Development OTP in use for {Identifier}. This is an authentication bypass.",
                 identifier);
+        }
+        else if (qa)
+        {
+            _logger.LogInformation("QA account sign-in code issued for {Identifier} ({Purpose}); nothing emailed.", identifier, purpose);
         }
         else
         {

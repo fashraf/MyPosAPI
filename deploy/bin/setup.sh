@@ -86,34 +86,75 @@ say "3/6 nginx: $pos (+ *.$root), $api, $ayn"
 web_port=$(grep -E '^WEB_PORT=' "$base/.env" | cut -d= -f2)
 api_port=$(grep -E '^API_PORT=' "$base/.env" | cut -d= -f2)
 ayn_port=$(grep -E '^AYN_PORT=' "$base/.env" | cut -d= -f2)
+# One site per address. Port 80 serves the certificate check and moves everything else to HTTPS once the address
+# has its own certificate (/etc/letsencrypt/live/<first name>/); port 443 uses exactly that certificate. Written whole
+# by this script every time (certbot only fetches certificates: "certonly"), so a wildcard name on the POS site can
+# never make another address show the POS certificate again.
 site() { # name, server names, local port
-  local file="/etc/nginx/sites-available/mypos-$e-$1.conf"
-  # certbot adds the HTTPS part to this file; keep it when it is already there.
-  if [[ -f "$file" ]] && grep -q "managed by Certbot" "$file"; then echo "   $1: kept (has HTTPS)"; return; fi
-  cat > "$file" <<NGINX
-# Nazad $e — $1. Written by /opt/mypos/bin/setup.sh; certbot adds the HTTPS part.
-server {
-    listen 80;
-    listen [::]:80;
-    server_name $2;
-    client_max_body_size 25m;
-    location / {
-        proxy_pass http://127.0.0.1:$3;
+  local file="/etc/nginx/sites-available/mypos-$e-$1.conf" first="${2%% *}"
+  local live="/etc/letsencrypt/live/$first"
+  local proxy="        proxy_pass http://127.0.0.1:$3;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_read_timeout 300s;
+        proxy_read_timeout 300s;"
+  if [[ -f "$live/fullchain.pem" ]]; then
+    cat > "$file" <<NGINX
+# Nazad $e — $1. Written by /opt/mypos/bin/setup.sh (run it again to rewrite).
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $2;
+    location /.well-known/acme-challenge/ { root /var/www/html; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name $2;
+    ssl_certificate $live/fullchain.pem;
+    ssl_certificate_key $live/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    client_max_body_size 25m;
+    location / {
+$proxy
     }
 }
 NGINX
+  else
+    cat > "$file" <<NGINX
+# Nazad $e — $1. Written by /opt/mypos/bin/setup.sh; HTTPS is added when the address has its certificate.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $2;
+    client_max_body_size 25m;
+    location /.well-known/acme-challenge/ { root /var/www/html; }
+    location / {
+$proxy
+    }
+}
+NGINX
+  fi
   ln -sfn "$file" "/etc/nginx/sites-enabled/mypos-$e-$1.conf"
 }
 site pos "$pos *.$root" "$web_port"
 site api "$api" "$api_port"
 site ayn "$ayn" "$ayn_port"
 rm -f /etc/nginx/sites-enabled/default
+# Security headers and no version number, for every site on this server (checked by the Security run: SEC-MOD-03, SEC-MIN-01).
+cat > /etc/nginx/conf.d/mypos-security.conf <<'NGINX'
+# Written by /opt/mypos/bin/setup.sh
+server_tokens off;
+add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "SAMEORIGIN" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+add_header Permissions-Policy "geolocation=(), microphone=()" always;
+NGINX
+mkdir -p /var/www/html
 nginx -t && systemctl reload nginx
 
 say "4/6 Firewall: SSH, HTTP, HTTPS only (the database is never reachable from outside)"
@@ -133,11 +174,19 @@ if (( https )); then
   for h in "$pos" "$api" "$ayn"; do
     ip=$(getent ahostsv4 "$h" | awk 'NR==1{print $1}' || true)
     if [[ -n "$me" && "$ip" == "$me" ]]; then
-      certbot --nginx -n --agree-tos --redirect "${mail[@]}" -d "$h" >/dev/null && echo "   HTTPS on: https://$h"
+      # Fetch only (certonly, webroot): the site files below are written by this script, one certificate each.
+      certbot certonly -n --agree-tos --webroot -w /var/www/html --cert-name "$h" "${mail[@]}" -d "$h" >/dev/null && echo "   certificate: $h"
     else
       echo "   $h points to '${ip:-nowhere}', not this server (${me:-unknown}): add its DNS record, wait, then run setup again."
     fi
   done
+  site pos "$pos *.$root" "$web_port"
+  site api "$api" "$api_port"
+  site ayn "$ayn" "$ayn_port"
+  [[ -f /etc/letsencrypt/options-ssl-nginx.conf ]] || curl -fsS -m 20 -o /etc/letsencrypt/options-ssl-nginx.conf \
+    https://raw.githubusercontent.com/certbot/certbot/master/certbot-nginx/certbot_nginx/_internal/tls_configs/options-ssl-nginx.conf
+  nginx -t && systemctl reload nginx
+  for h in "$pos" "$api" "$ayn"; do [[ -f "/etc/letsencrypt/live/$h/fullchain.pem" ]] && echo "   HTTPS on: https://$h"; done
 else
   echo "   skipped (--no-https)"
 fi

@@ -175,6 +175,9 @@ try
     /* Staging is allowed too: it holds test data only, and without an SMS/e-mail sender the fixed code is the
        only way testers and the QA suite can sign in there. Production still refuses to start. */
     /* Temporarily allowed everywhere (no SMS/e-mail sender yet), but never silently. */
+    /* Production never takes a fixed code: neither the dev code nor the QA account's. */
+    if (builder.Environment.IsProduction() && (auth.UseFixedDevOtp || !string.IsNullOrWhiteSpace(auth.QaOtp)))
+        throw new InvalidOperationException("Auth:UseFixedDevOtp / Auth:QaOtp are set in Production. Remove them: they bypass the emailed sign-in code.");
     if (auth.UseFixedDevOtp && !builder.Environment.IsDevelopment() && !builder.Environment.IsStaging())
     {
         Log.Warning("Auth:UseFixedDevOtp is ON in {Environment}: every sign-in code is {Code}. Anyone who knows a user's email can sign in. " +
