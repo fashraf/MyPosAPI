@@ -72,6 +72,9 @@ try
         return await PosApi.Features.SuperAdmin.SuperAdminSetup.CreateAdminAsync(builder.Configuration, args[adminAt + 1],
             adminAt + 2 < args.Length ? args[adminAt + 2] : "Super admin");
 
+    if (Array.IndexOf(args, "--reset-admin-2fa") is var r2At and >= 0 && r2At + 1 < args.Length)
+        return await PosApi.Features.SuperAdmin.SuperAdminSetup.ResetTwoFactorAsync(builder.Configuration, args[r2At + 1]);
+
     if (Array.IndexOf(args, "--register-main") is var mainAt and >= 0 && mainAt + 1 < args.Length)
         return await PosApi.Features.SuperAdmin.SuperAdminSetup.RegisterMainAsync(builder.Configuration, args[mainAt + 1],
             mainAt + 2 < args.Length ? args[mainAt + 2] : "Main");

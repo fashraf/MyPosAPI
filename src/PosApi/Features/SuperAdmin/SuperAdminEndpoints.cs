@@ -38,7 +38,7 @@ public static partial class SuperAdminEndpoints
     public static void MapSuperAdminEndpoints(this IEndpointRouteBuilder app)
     {
         var open = app.MapGroup("/api/sa").WithTags("Super admin").RequireRateLimiting("auth");
-        open.MapPost("/auth/login", LoginAsync).AllowAnonymous();
+        AdminSignIn.Map(open);   // password or Google, then the authenticator code (no fixed code any more)
 
         var g = app.MapGroup("/api/sa").WithTags("Super admin").RequireRateLimiting("standard")
             .RequireAuthorization(p => p.RequireRole(Role));
@@ -57,36 +57,6 @@ public static partial class SuperAdminEndpoints
     }
 
     /* ------------------------------------------------------------------ sign in */
-
-    private static async Task<IResult> LoginAsync(LoginBody body, ControlStore control, IPasswordHasher hasher, IJwtTokenService tokens, IConfiguration config, CancellationToken ct)
-    {
-        if (!control.Options.IsMulti) return Error(404, "not_enabled", "SaaS mode is not switched on for this API.", "وضع الخدمة السحابية غير مفعل.");
-        await using var c = await control.OpenAsync(ct);
-        /* The console's sign-in box takes a username or an email. */
-        var who = (body.Identifier ?? body.Username ?? body.Email ?? body.Mobile ?? "").Trim().ToLowerInvariant();
-        var row = (await control.Query(c).Query("control.admin_user").Where(w => w.Where("email", who).OrWhere("username", who))
-            .GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
-        if (row is not null && row["expires_on"] is DateTime exp && exp.Date < DateTime.UtcNow.Date)
-            return Error(401, "account_expired", $"This administrator account ended on {exp:dd.MM.yyyy}. Ask another administrator to extend it.", "انتهت صلاحية حساب المسؤول.");
-        if (row is null || !(bool)(row["is_active"] ?? true) || !hasher.Verify(body.Password ?? "", (string)row["password_hash"]!, (string)row["password_salt"]!))
-            return Error(401, "bad_credentials", "That username or password is not correct.", "اسم المستخدم أو كلمة المرور غير صحيحة.");
-        /* Second step: the code (fixed while no SMS/e-mail sender is connected, like the POS sign-in). */
-        if (string.IsNullOrWhiteSpace(body.Otp))
-            return Results.Ok(new { otpRequired = true, name = (string)row["name"]! });
-        if (body.Otp.Trim() != (config["Auth:FixedDevOtp"] ?? "1234"))
-            return Error(401, "bad_code", "That code is not correct.", "الرمز غير صحيح.");
-        var email = (string)row["email"]!;
-        await control.Query(c).Query("control.admin_user").Where("admin_id", row["admin_id"]).UpdateAsync(
-            new Dictionary<string, object?> { ["last_login_at_utc"] = DateTime.UtcNow }, cancellationToken: ct);
-        TenantContext.Admin = true;
-        var pair = tokens.Issue(Convert.ToString(row["admin_id"])!, email, Role, ["sa.all"], [], AdminTokenLife(config));
-        await control.LogAsync(null, "admin_login", null, email, ct);
-        return Results.Ok(new
-        {
-            accessToken = pair.AccessToken, expiresAtUtc = pair.AccessExpiresAtUtc, name = (string)row["name"]!, email,
-            username = row["username"] as string, mustChangePassword = (bool)(row["must_change_password"] ?? false),
-        });
-    }
 
     private static async Task<IResult> ChangePasswordAsync(PasswordBody body, ControlStore control, IPasswordHasher hasher, ICurrentUser user, CancellationToken ct)
     {

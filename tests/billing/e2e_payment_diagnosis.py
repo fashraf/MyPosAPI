@@ -6,6 +6,8 @@ Replays the real case from staging (invoice 6, 15 Dec 2026): STC Pay with a wron
 SNB mada card refused with bank code 56 while the keys were TEST keys, then the invoice replaced by a newer try.
 Also: the same card refusal in LIVE mode (the customer's card), no funds (51), a late STC Pay confirmation on an
 invoice that was already replaced (must still activate: the money was taken), the report and its CSV."""
+import sys as _s, os as _o; _s.path.insert(0, _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), '..'))
+from ayn_login import ayn_token
 import base64, json, subprocess, sys, threading, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -50,7 +52,7 @@ def mode(m):
          "returnBaseUrl": "https://pos.example.sa", "checkoutMode": "form", "methods": ["creditcard", "stcpay"], "networks": ["mada", "visa"]},
          "secretKey": KEYS[m], "webhookSecret": "wh_diag"}, at)
 
-at = call("POST", "/api/sa/auth/login", {"email": "admin@possa.local", "password": "Script@2026", "otp": "1234"})[1]["accessToken"]
+at = ayn_token(API)
 l = call("POST", "/api/auth/login", {"identifier": "khalid@najd.sa", "password": "Nazad@1234"})[1]
 ct = call("POST", "/api/auth/verify", {"challengeId": l["challengeId"], "code": "1234"})[1]["accessToken"]
 subprocess.run(["sudo", "-u", "postgres", "psql", "-d", "MYPOS_CONTROL", "-Atc", "update control.billing_invoice set status='cancelled' where status='pending'"], capture_output=True)

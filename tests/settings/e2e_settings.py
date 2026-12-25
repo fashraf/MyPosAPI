@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Ayn → Settings → QR code: the platform's receipt QR size reaches every client; square only; range enforced."""
+import sys as _s, os as _o; _s.path.insert(0, _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), '..'))
+from ayn_login import ayn_token
 import json, sys, urllib.request
 API = "http://127.0.0.1:5301"
 fails = 0
@@ -12,7 +14,7 @@ def call(method, path, body=None, token=None):
     try:
         with urllib.request.urlopen(req, timeout=30) as r: return r.status, json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"null")
-s, a = call("POST", "/api/sa/auth/login", {"email": "admin@possa.local", "password": "Script@2026", "otp": "1234"}); at = a["accessToken"]
+at = ayn_token(API)
 s, l = call("POST", "/api/auth/login", {"identifier": "khalid@najd.sa", "password": "Nazad@1234"})
 s, v = call("POST", "/api/auth/verify", {"challengeId": l["challengeId"], "code": "1234"}); ct = v["accessToken"]
 s, r = call("PUT", "/api/sa/settings/qr", {"widthPx": 300, "heightPx": 280}, at)

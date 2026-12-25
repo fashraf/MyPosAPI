@@ -44,6 +44,7 @@ services:
       Cors__AllowedOrigins__1: https://${AYN_HOST}
       Cors__AllowedOrigins__2: https://${API_HOST}
       Auth__LoginMode: TwoStep
+      Auth__GoogleClientId: ${GOOGLE_CLIENT_ID:-}   # Ayn "Sign in with Google" (Google Cloud → OAuth client, web)
       Auth__UseFixedDevOtp: "false"
       Auth__OtpValidMinutes: "10"
       RateLimiting__AuthPermitLimit: ${AUTH_PERMIT_LIMIT:-10}

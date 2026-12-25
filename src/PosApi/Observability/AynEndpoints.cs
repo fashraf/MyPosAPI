@@ -21,7 +21,7 @@ namespace PosApi.Observability;
 public static class AynEndpoints
 {
     public sealed record UserStatusBody(bool Active, string? Reason);
-    public sealed record AdminBody(string Username, string Name, string Email, string? Role, string? ExpiresOn, string? Mobile);
+    public sealed record AdminBody(string Username, string Name, string Email, string? Role, string? ExpiresOn, string? Mobile, string? SignIn = null);
     public sealed record AdminExpiryBody(string? ExpiresOn);
     public sealed record PaymentBody(long ClientId, long AmountH, string? Method, string? Reference, string? Period, string? Note, string? PaidOn);
 
@@ -88,6 +88,7 @@ public static class AynEndpoints
         g.MapPost("/admins", CreateAdminAsync);
         g.MapPost("/admins/{adminId:long}/status", AdminStatusAsync);
         g.MapPost("/admins/{adminId:long}/expiry", AdminExpiryAsync);
+        g.MapPost("/admins/{adminId:long}/reset-2fa", AdminResetTwoFactorAsync);
         g.MapGet("/emails/check", async (string? email, ControlStore c, IDb db, CancellationToken ct) =>
         {
             var hit = await EmailInUseAsync(c, db, email, ct);
@@ -969,6 +970,9 @@ public static class AynEndpoints
             expiresOn = a.TryGetValue("expires_on", out var ex) && ex is DateTime e ? e.ToString("yyyy-MM-dd") : null,
             expired = a.TryGetValue("expires_on", out var ex2) && ex2 is DateTime e2 && e2.Date < DateTime.UtcNow.Date,
             lastActionAt = lastSeen.GetValueOrDefault(((string)a["email"]!).ToLowerInvariant()),
+            signIn = a.TryGetValue("sign_in_method", out var sm) && sm is string m ? m : "password",
+            twoFactor = a.TryGetValue("totp_enabled", out var te) && te is true,
+            isOwner = a.TryGetValue("is_owner", out var io) && io is true,
         }));
     }
 
@@ -985,16 +989,18 @@ public static class AynEndpoints
         if (used is not null) return Fail(409, "email_in_use", $"{email} is already used by {used}. Every email must be unique across Ayn and all clients.");
         DateTime? expires = DateTime.TryParse(body.ExpiresOn, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var exd) ? exd.Date : null;
         if (expires is not null && expires < DateTime.UtcNow.Date) return Fail(422, "expiry_past", "The end date is in the past.");
-        var password = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(9)).Replace('/', 'x').Replace('+', 'y');
+        /* Google administrators have no Ayn password: an unknown random one is stored so a password can never match. */
+        var google = string.Equals(body.SignIn, "google", StringComparison.OrdinalIgnoreCase);
+        var password = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(google ? 32 : 9)).Replace('/', 'x').Replace('+', 'y');
         var (hash, salt) = hasher.Hash(password);
         await q.Query("control.admin_user").InsertAsync(new Dictionary<string, object?>
         {
             ["email"] = email, ["username"] = username, ["name"] = body.Name.Trim(), ["role"] = string.IsNullOrWhiteSpace(body.Role) ? "Super admin" : body.Role.Trim(),
             ["password_hash"] = hash, ["password_salt"] = salt, ["must_change_password"] = true, ["is_active"] = true, ["created_at_utc"] = DateTime.UtcNow,
-            ["expires_on"] = expires,
+            ["expires_on"] = expires, ["sign_in_method"] = google ? "google" : "password", ["must_change_password"] = !google,
         }, cancellationToken: ct);
-        var audit = await ConsoleEndpoints.Record(control, null, "admin.create", $"Created administrator {username}", null, email, null, user, http, ct);
-        return Results.Ok(new { ok = true, username, temporaryPassword = password, audit });
+        var audit = await ConsoleEndpoints.Record(control, null, "admin.create", $"Created administrator {username} ({(google ? "Google" : "password")} + authenticator)", null, email, null, user, http, ct);
+        return Results.Ok(new { ok = true, username, signIn = google ? "google" : "password", temporaryPassword = google ? null : password, audit });
     }
 
     private static async Task<IResult> AdminStatusAsync(long adminId, UserStatusBody body, ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct)
@@ -1004,6 +1010,7 @@ public static class AynEndpoints
         var row = (await q.Query("control.admin_user").Where("admin_id", adminId).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
         if (row is null) return Fail(404, "not_found", "That administrator does not exist.");
         if (string.Equals((string)row["email"]!, user.Username, StringComparison.OrdinalIgnoreCase) && !body.Active) return Fail(422, "self", "You cannot deactivate your own account.");
+        if (row.TryGetValue("is_owner", out var owner) && owner is true && !body.Active) return Fail(422, "owner", "The owner account cannot be switched off.");
         if (!body.Active && await q.Query("control.admin_user").Where("is_active", true).CountAsync<int>(cancellationToken: ct) <= 1) return Fail(422, "last_admin", "At least one active administrator must remain.");
         await q.Query("control.admin_user").Where("admin_id", adminId).UpdateAsync(new Dictionary<string, object?> { ["is_active"] = body.Active }, cancellationToken: ct);
         var audit = await ConsoleEndpoints.Record(control, null, body.Active ? "admin.activate" : "admin.deactivate", $"{(body.Active ? "Activated" : "Deactivated")} administrator {row["username"] ?? row["email"]}", null, null, body.Reason, user, http, ct);
@@ -1014,9 +1021,32 @@ public static class AynEndpoints
     {
         DateTime? expires = DateTime.TryParse(body.ExpiresOn, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var d) ? d.Date : null;
         await using var c = await control.OpenAsync(ct);
+        if (expires is not null && await control.Query(c).Query("control.admin_user").Where("admin_id", adminId).Where("is_owner", true).ExistsAsync(cancellationToken: ct))
+            return Fail(422, "owner", "The owner account has no end date.");
         var n = await control.Query(c).Query("control.admin_user").Where("admin_id", adminId).UpdateAsync(new Dictionary<string, object?> { ["expires_on"] = expires }, cancellationToken: ct);
         if (n == 0) return Fail(404, "not_found", "That administrator does not exist.");
         var audit = await ConsoleEndpoints.Record(control, null, "admin.expiry", "Changed administrator end date", null, expires?.ToString("dd.MM.yyyy") ?? "no end date", null, user, http, ct);
+        return Results.Ok(new { ok = true, audit });
+    }
+
+    /// <summary>
+    /// The owner resets another administrator's authenticator (lost phone): their next sign-in shows a new QR code.
+    /// Nobody can reset the owner's from Ayn; the owner uses a recovery code, or on the server:
+    /// dotnet PosApi.dll --reset-admin-2fa owner@example.com
+    /// </summary>
+    private static async Task<IResult> AdminResetTwoFactorAsync(long adminId, ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct)
+    {
+        await using var c = await control.OpenAsync(ct);
+        var q = control.Query(c);
+        var me = (await q.Query("control.admin_user").WhereRaw("LOWER(email) = ?", (user.Username ?? "").ToLowerInvariant()).GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>().FirstOrDefault();
+        if (me is null || me["is_owner"] is not true) return Fail(403, "owner_only", "Only the owner can reset an administrator's authenticator.");
+        var row = (await q.Query("control.admin_user").Where("admin_id", adminId).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+        if (row is null) return Fail(404, "not_found", "That administrator does not exist.");
+        if (row["is_owner"] is true) return Fail(422, "owner", "The owner's authenticator is reset with a recovery code or on the server, not from Ayn.");
+        await q.Query("control.admin_user").Where("admin_id", adminId).UpdateAsync(new Dictionary<string, object?>
+            { ["totp_enabled"] = false, ["totp_secret"] = null, ["totp_last_step"] = null, ["recovery_codes"] = null }, cancellationToken: ct);
+        var audit = await ConsoleEndpoints.Record(control, null, "admin.reset_2fa", $"Reset the authenticator of {row["username"] ?? row["email"]}", null, null, null, user, http, ct);
         return Results.Ok(new { ok = true, audit });
     }
 

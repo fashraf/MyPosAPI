@@ -4,6 +4,8 @@ the SMTP sink on :1025. Covers: Ayn keys (never echoed), plans and price version
 price / client discount / coupon / credit, checkout → Moyasar invoice → verify (never trusted before Moyasar says
 paid, exact amount), webhook secret, idempotency, Free cap and feature locks (402), expired: no new shift, grace
 for the open shift, continue on Free, extra days, reminders once per period, isolation."""
+import sys as _s, os as _o; _s.path.insert(0, _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), '..'))
+from ayn_login import ayn_token
 import base64, json, subprocess, sys, threading, time, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -52,7 +54,7 @@ def call(method, path, body=None, token=None, headers=None):
         except ValueError: return e.code, d
 def sql(db, q): return subprocess.run(["sudo", "-u", "postgres", "psql", "-d", db, "-Atc", q], capture_output=True, text=True).stdout.strip()
 
-s, a = call("POST", "/api/sa/auth/login", {"email": "admin@possa.local", "password": "Script@2026", "otp": "1234"}); at = a["accessToken"]
+s, a = (200, {"accessToken": ayn_token(API, "admin@possa.local", "Script@2026")}); at = a["accessToken"]
 l = call("POST", "/api/auth/login", {"identifier": "khalid@najd.sa", "password": "Nazad@1234"})[1]
 ct = call("POST", "/api/auth/verify", {"challengeId": l["challengeId"], "code": "1234"})[1]["accessToken"]
 sql("MYPOS_CONTROL", "delete from control.coupon_use where tenant_id = 1; delete from control.coupon where code like 'QA%'; update control.billing_invoice set status = 'cancelled' where tenant_id = 1 and status = 'pending'; delete from control.reminder_log;")
