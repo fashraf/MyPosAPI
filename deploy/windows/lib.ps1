@@ -147,6 +147,9 @@ function Write-ApiConfig($c, [string]$Folder, [string]$Tag) {
     Auth__UseFixedDevOtp = $(if ($c.environment -ne 'production' -and $c.PSObject.Properties['fixedOtp'] -and $c.fixedOtp -eq $true) { 'true' } else { 'false' })
     Auth__FixedDevOtp = '1234'
     Auth__OtpValidMinutes = '10'
+    # The QA suite's own account (staging only): "qaEmail" and "qaOtp" in config\mypos.json; the API refuses them in production.
+    Auth__QaEmail = $(if ($c.environment -ne 'production' -and $c.PSObject.Properties['qaEmail']) { $c.qaEmail } else { '' })
+    Auth__QaOtp = $(if ($c.environment -ne 'production' -and $c.PSObject.Properties['qaOtp']) { $c.qaOtp } else { '' })
     # Staging: the QA suite signs in many times from one address.
     RateLimiting__AuthPermitLimit = $(if ($c.environment -eq 'staging') { '60' } else { '10' })
     # Order light (ESP32): device key and poll interval, from config\mypos.json ("orderLightKey", "orderLightPollSeconds").
