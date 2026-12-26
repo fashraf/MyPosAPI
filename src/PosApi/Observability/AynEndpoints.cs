@@ -89,6 +89,8 @@ public static class AynEndpoints
         g.MapPost("/admins/{adminId:long}/status", AdminStatusAsync);
         g.MapPost("/admins/{adminId:long}/expiry", AdminExpiryAsync);
         g.MapPost("/admins/{adminId:long}/reset-2fa", AdminResetTwoFactorAsync);
+        g.MapPut("/admins/{adminId:long}", AdminEditAsync);
+        g.MapPost("/admins/{adminId:long}/make-owner", AdminMakeOwnerAsync);
         g.MapGet("/emails/check", async (string? email, ControlStore c, IDb db, CancellationToken ct) =>
         {
             var hit = await EmailInUseAsync(c, db, email, ct);
@@ -973,6 +975,7 @@ public static class AynEndpoints
             signIn = a.TryGetValue("sign_in_method", out var sm) && sm is string m ? m : "password",
             twoFactor = a.TryGetValue("totp_enabled", out var te) && te is true,
             isOwner = a.TryGetValue("is_owner", out var io) && io is true,
+            mobile = a.TryGetValue("mobile", out var mob) ? mob as string : null,
         }));
     }
 
@@ -989,15 +992,15 @@ public static class AynEndpoints
         if (used is not null) return Fail(409, "email_in_use", $"{email} is already used by {used}. Every email must be unique across Ayn and all clients.");
         DateTime? expires = DateTime.TryParse(body.ExpiresOn, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var exd) ? exd.Date : null;
         if (expires is not null && expires < DateTime.UtcNow.Date) return Fail(422, "expiry_past", "The end date is in the past.");
-        /* Google administrators have no Ayn password: an unknown random one is stored so a password can never match. */
-        var google = string.Equals(body.SignIn, "google", StringComparison.OrdinalIgnoreCase);
-        var password = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(google ? 32 : 9)).Replace('/', 'x').Replace('+', 'y');
+        /* Every administrator: password + authenticator (Google sign-in was removed on 26 Dec 2026). */
+        const bool google = false;
+        var password = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(9)).Replace('/', 'x').Replace('+', 'y');
         var (hash, salt) = hasher.Hash(password);
         await q.Query("control.admin_user").InsertAsync(new Dictionary<string, object?>
         {
             ["email"] = email, ["username"] = username, ["name"] = body.Name.Trim(), ["role"] = string.IsNullOrWhiteSpace(body.Role) ? "Super admin" : body.Role.Trim(),
             ["password_hash"] = hash, ["password_salt"] = salt, ["must_change_password"] = true, ["is_active"] = true, ["created_at_utc"] = DateTime.UtcNow,
-            ["expires_on"] = expires, ["sign_in_method"] = google ? "google" : "password", ["must_change_password"] = !google,
+            ["expires_on"] = expires, ["sign_in_method"] = "password", ["mobile"] = string.IsNullOrWhiteSpace(body.Mobile) ? null : body.Mobile.Trim(),
         }, cancellationToken: ct);
         var audit = await ConsoleEndpoints.Record(control, null, "admin.create", $"Created administrator {username} ({(google ? "Google" : "password")} + authenticator)", null, email, null, user, http, ct);
         return Results.Ok(new { ok = true, username, signIn = google ? "google" : "password", temporaryPassword = google ? null : password, audit });
@@ -1026,6 +1029,96 @@ public static class AynEndpoints
         var n = await control.Query(c).Query("control.admin_user").Where("admin_id", adminId).UpdateAsync(new Dictionary<string, object?> { ["expires_on"] = expires }, cancellationToken: ct);
         if (n == 0) return Fail(404, "not_found", "That administrator does not exist.");
         var audit = await ConsoleEndpoints.Record(control, null, "admin.expiry", "Changed administrator end date", null, expires?.ToString("dd.MM.yyyy") ?? "no end date", null, user, http, ct);
+        return Results.Ok(new { ok = true, audit });
+    }
+
+    public sealed record AdminEditBody(string? Name, string? Username, string? Email, string? Mobile, string? Role, string? NewPassword, bool? MustChangePassword);
+
+    /// <summary>
+    /// Edit an administrator: name, username, email, mobile, role and (optionally) a new password. Only the owner edits
+    /// the owner. Anyone may edit their own details; a password you set for someone else must be changed at their next
+    /// sign-in (unless you untick that). The email stays unique across Ayn and every client. Audited, without values.
+    /// </summary>
+    private static async Task<IResult> AdminEditAsync(long adminId, AdminEditBody body, ControlStore control, IDb db, IPasswordHasher hasher,
+        ICurrentUser user, HttpContext http, CancellationToken ct)
+    {
+        await using var c = await control.OpenAsync(ct);
+        var q = control.Query(c);
+        var row = (await q.Query("control.admin_user").Where("admin_id", adminId).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+        if (row is null) return Fail(404, "not_found", "That administrator does not exist.");
+        var me = (await q.Query("control.admin_user").WhereRaw("LOWER(email) = ?", (user.Username ?? "").ToLowerInvariant()).GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>().FirstOrDefault();
+        var self = me is not null && Convert.ToInt64(me["admin_id"]) == adminId;
+        var iAmOwner = me?["is_owner"] is true;
+        if (row["is_owner"] is true && !self && !iAmOwner) return Fail(403, "owner_only", "Only the owner can edit the owner's account.");
+
+        var set = new Dictionary<string, object?>();
+        var changed = new List<string>();
+        if (body.Name is { } name && name.Trim() != (string)row["name"]!)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return Fail(422, "missing", "The name cannot be empty.");
+            set["name"] = name.Trim(); changed.Add("name");
+        }
+        if (body.Username is { } un && un.Trim().ToLowerInvariant() != ((row["username"] as string) ?? ""))
+        {
+            var u = un.Trim().ToLowerInvariant();
+            if (u.Length < 3) return Fail(422, "username", "A username needs 3 or more characters.");
+            if (await q.Query("control.admin_user").Where("username", u).WhereNot("admin_id", adminId).ExistsAsync(cancellationToken: ct))
+                return Fail(409, "exists", "That username is already taken.");
+            set["username"] = u; changed.Add("username");
+        }
+        if (body.Email is { } em && em.Trim().ToLowerInvariant() != ((string)row["email"]!).ToLowerInvariant())
+        {
+            var e = em.Trim().ToLowerInvariant();
+            if (!e.Contains('@') || !e.Contains('.')) return Fail(422, "email", "Enter a valid email address.");
+            var used = await EmailInUseAsync(control, db, e, ct);
+            if (used is not null) return Fail(409, "email_in_use", $"{e} is already used by {used}. Every email must be unique across Ayn and all clients.");
+            set["email"] = e; changed.Add("email");
+        }
+        if (body.Mobile is { } mo && mo.Trim() != ((row.TryGetValue("mobile", out var m0) ? m0 as string : null) ?? ""))
+        {
+            set["mobile"] = string.IsNullOrWhiteSpace(mo) ? null : mo.Trim(); changed.Add("mobile");
+        }
+        if (body.Role is { } role && role.Trim() != ((row["role"] as string) ?? "Super admin"))
+        {
+            if (row["is_owner"] is true) return Fail(422, "owner", "The owner's role does not change. Make someone else the owner first.");
+            set["role"] = string.IsNullOrWhiteSpace(role) ? "Super admin" : role.Trim(); changed.Add("role");
+        }
+        if (!string.IsNullOrEmpty(body.NewPassword))
+        {
+            var pw = body.NewPassword;
+            if (pw.Length < 10 || !pw.Any(char.IsLetter) || !pw.Any(char.IsDigit))
+                return Fail(422, "weak_password", "Use at least 10 characters with letters and numbers.");
+            var (hash, salt) = hasher.Hash(pw);
+            set["password_hash"] = hash; set["password_salt"] = salt;
+            set["must_change_password"] = !self && (body.MustChangePassword ?? true);
+            changed.Add("password");
+        }
+        else if (body.MustChangePassword is { } must && !self)
+        {
+            set["must_change_password"] = must; changed.Add("must change password");
+        }
+        if (set.Count == 0) return Results.Ok(new { ok = true, changed });
+        await q.Query("control.admin_user").Where("admin_id", adminId).UpdateAsync(set, cancellationToken: ct);
+        var who = (row["username"] as string) ?? (string)row["email"]!;
+        var audit = await ConsoleEndpoints.Record(control, null, "admin.edit", $"Edited administrator {who}: {string.Join(", ", changed)}", null, null, null, user, http, ct);
+        return Results.Ok(new { ok = true, changed, audit });
+    }
+
+    /// <summary>The owner hands the owner role to another active administrator (one owner at a time).</summary>
+    private static async Task<IResult> AdminMakeOwnerAsync(long adminId, ControlStore control, ICurrentUser user, HttpContext http, CancellationToken ct)
+    {
+        await using var c = await control.OpenAsync(ct);
+        var q = control.Query(c);
+        var me = (await q.Query("control.admin_user").WhereRaw("LOWER(email) = ?", (user.Username ?? "").ToLowerInvariant()).GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>().FirstOrDefault();
+        if (me?["is_owner"] is not true) return Fail(403, "owner_only", "Only the owner can hand over the owner role.");
+        var row = (await q.Query("control.admin_user").Where("admin_id", adminId).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
+        if (row is null) return Fail(404, "not_found", "That administrator does not exist.");
+        if (row["is_active"] is false) return Fail(422, "inactive", "Activate this administrator first.");
+        await q.Query("control.admin_user").Where("is_owner", true).UpdateAsync(new Dictionary<string, object?> { ["is_owner"] = false }, cancellationToken: ct);
+        await q.Query("control.admin_user").Where("admin_id", adminId).UpdateAsync(new Dictionary<string, object?> { ["is_owner"] = true, ["expires_on"] = null }, cancellationToken: ct);
+        var audit = await ConsoleEndpoints.Record(control, null, "admin.owner", $"Made {(row["username"] as string) ?? row["email"]} the owner", null, null, null, user, http, ct);
         return Results.Ok(new { ok = true, audit });
     }
 
