@@ -30,9 +30,9 @@ public static class AdminSignIn
 
     public static void Map(RouteGroupBuilder open)
     {
-        open.MapGet("/auth/options", (IConfiguration config) => Results.Ok(new { googleClientId = GoogleClientId(config), twoFactor = true })).AllowAnonymous();
+        /* Google sign-in was removed on 26 Dec 2026: every administrator uses a password + authenticator. */
+        open.MapGet("/auth/options", () => Results.Ok(new { googleClientId = (string?)null, twoFactor = true })).AllowAnonymous();
         open.MapPost("/auth/login", PasswordAsync).AllowAnonymous();
-        open.MapPost("/auth/google", GoogleAsync).AllowAnonymous();
         open.MapPost("/auth/totp", CodeAsync).AllowAnonymous();
         open.MapPost("/auth/totp/enroll", EnrollAsync).AllowAnonymous();
     }
@@ -50,8 +50,6 @@ public static class AdminSignIn
             .GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
         if (row is null || !hasher.Verify(body.Password ?? "", (string)row["password_hash"]!, (string)row["password_salt"]!))
             return Err(401, "bad_credentials", "That username or password is not correct.");
-        if (Str(row, "sign_in_method") == "google")
-            return Err(401, "use_google", "This administrator signs in with Google: use \u201cSign in with Google\u201d.");
         return await NextStepAsync(row, control, config, ct);
     }
 
