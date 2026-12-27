@@ -14,10 +14,49 @@ namespace PosApi.Features.Orders;
 /// </summary>
 public static class OrderTimelineEndpoints
 {
-    public sealed record EventBody(string Kind, string? Detail);
+    /// <summary>
+    /// A print or drawer opening. Everything but Kind is optional, so an older till that sends only Kind and Detail
+    /// (the printer name) still works and counts as done.
+    /// </summary>
+    public sealed record EventBody(
+        string Kind, string? Detail,
+        bool? Ok = null, int? Ms = null, Dictionary<string, double>? Steps = null,
+        string? Error = null, string? ErrorCode = null, string? Via = null, string? Reason = null,
+        string? DeviceId = null, string? Source = null);
 
     private static readonly HashSet<string> Kinds = new(StringComparer.Ordinal)
-        { "print_receipt", "print_kitchen", "print_a4", "print_other" };
+        { "print_receipt", "print_kitchen", "print_a4", "print_other", "drawer_open" };
+
+    private static string? Cut(string? v, int max) => string.IsNullOrWhiteSpace(v) ? null : v.Length > max ? v[..max] : v;
+
+    /// <summary>The row to store. Step names and values are checked: short names, sane numbers, at most 16 steps.</summary>
+    internal static Dictionary<string, object?> Row(long invoiceNo, EventBody body, string actor)
+    {
+        string? steps = null;
+        if (body.Steps is { Count: > 0 })
+        {
+            var clean = body.Steps
+                .Where(kv => kv.Key.Length is > 0 and <= 30 && kv.Key.All(ch => char.IsLetterOrDigit(ch) || ch is '.' or '_' or '-'))
+                .Take(16)
+                .ToDictionary(kv => kv.Key, kv => Math.Clamp(Math.Round(kv.Value), 0, 3_600_000));
+            steps = System.Text.Json.JsonSerializer.Serialize(clean);
+            if (steps.Length > 1000) steps = null;
+        }
+        return new Dictionary<string, object?>
+        {
+            ["invoice_no"] = invoiceNo, ["kind"] = body.Kind,
+            ["detail"] = Cut(body.Detail, 200),
+            ["actor"] = actor, ["at_utc"] = DateTime.UtcNow,
+            ["ok"] = body.Ok ?? true,
+            ["total_ms"] = body.Ms is null ? null : Math.Clamp(body.Ms.Value, 0, 3_600_000),
+            ["steps_json"] = steps,
+            ["error"] = body.Ok == false ? Cut(body.Error, 300) : null,
+            ["error_code"] = body.Ok == false ? Cut(body.ErrorCode, 30) : null,
+            ["via"] = Cut(body.Via, 20), ["reason"] = Cut(body.Reason, 60),
+            ["device_id"] = Cut(body.DeviceId, 64),
+            ["source"] = body.Source is "app" or "web" ? body.Source : null,
+        };
+    }
 
     public static void MapOrderTimelineEndpoints(this IEndpointRouteBuilder app)
     {
@@ -31,12 +70,17 @@ public static class OrderTimelineEndpoints
             var q = db.Query(conn);
             if (!await q.Query("sales.sale").Where("invoice_no", invoiceNo).ExistsAsync())
                 return Results.Json(ApiError.Create("not_found", "There is no order with that number.", "لا يوجد طلب بهذا الرقم."), statusCode: 404);
-            await q.Query("sales.order_event").InsertAsync(new Dictionary<string, object?>
-            {
-                ["invoice_no"] = invoiceNo, ["kind"] = body.Kind,
-                ["detail"] = body.Detail is { Length: > 200 } d ? d[..200] : body.Detail,
-                ["actor"] = user.Username, ["at_utc"] = DateTime.UtcNow,
-            });
+            await q.Query("sales.order_event").InsertAsync(Row(invoiceNo, body, user.Username));
+            return Results.NoContent();
+        });
+
+        /* A cash drawer opened without a sale ("no sale"): kept with order number 0, the cashier and the reason. */
+        g.MapPost("/device-events", async (EventBody body, IDb db, ICurrentUser user, CancellationToken ct) =>
+        {
+            if (body.Kind != "drawer_open")
+                return Results.Json(ApiError.Create("bad_kind", "Unknown event.", "حدث غير معروف."), statusCode: 422);
+            await using var conn = await db.OpenAsync(ct);
+            await db.Query(conn).Query("sales.order_event").InsertAsync(Row(0, body, user.Username));
             return Results.NoContent();
         });
 
@@ -73,7 +117,13 @@ public static class OrderTimelineEndpoints
 
             var events = await q.Query("sales.order_event").Where("invoice_no", invoiceNo).OrderBy("at_utc").GetAsync(cancellationToken: ct);
             foreach (var e in events.Cast<IDictionary<string, object?>>())
-                Add((string)e["kind"]!, e["at_utc"], (string?)e["detail"], (string?)e["actor"]);
+            {
+                var failed = e.TryGetValue("ok", out var okv) && okv is bool b && !b;
+                var detail = (string?)e["detail"];
+                if (failed) detail = $"FAILED: {e.Field("error") ?? "unknown"}{(detail is null ? "" : $" ({detail})")}";
+                else if (e.Field("total_ms") is { } ms) detail = $"{detail}{(detail is null ? "" : " · ")}{Convert.ToInt32(ms)} ms";
+                Add((string)e["kind"]!, e["at_utc"], detail, (string?)e["actor"]);
+            }
 
             if ((string)sale["status"]! == "voided")
                 Add(Str(doc, "replacedByInvoice") is not null ? "edited" : "cancelled", sale["voided_at_utc"],
