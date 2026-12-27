@@ -12,3 +12,4 @@ publish/
 # Deploy scripts live in deploy/bin (not build output)
 !deploy/bin/
 !deploy/bin/**
+__pycache__/
