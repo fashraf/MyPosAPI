@@ -35,6 +35,7 @@ public static class AynEndpoints
         g.MapGet("/clients/{id:long}/failures", FailuresAsync);
         g.MapGet("/orders/speed", (ControlStore c, IDb db, int? days, long? clientId, CancellationToken ct) => OrderSpeedAsync(c, db, days, clientId, ct));
         g.MapGet("/clients/{id:long}/orders/speed", (long id, ControlStore c, IDb db, int? days, CancellationToken ct) => OrderSpeedAsync(c, db, days, id, ct));
+        g.MapGet("/clients/{id:long}/orders/{invoiceNo:long}/calls", (long id, long invoiceNo, ControlStore c, IDb db, CancellationToken ct) => OrderCallsAsync(c, db, id, invoiceNo, ct));
         g.MapGet("/sessions", SessionsAsync);
         g.MapPost("/clients/{id:long}/users/{userId:long}/status", UserStatusAsync);
         g.MapPost("/clients/{id:long}/users/{userId:long}/sign-in", UserSignInAsync);
@@ -388,7 +389,7 @@ public static class AynEndpoints
             /* What was ordered (for the nested rows). */
             lines = await Rows(db, conn, f => f.Query("sales.sale_line as l").Join("sales.sale as s", "s.sale_id", "l.sale_id").Where("s.sold_at_utc", ">=", since).Where("s.status", "<>", "voided")
                 .Select("l.sale_id", "l.line_no", "l.name_en", "l.name_ar", "l.quantity", "l.line_total_h", "l.options_text").OrderBy("l.sale_id", "l.line_no").Limit(100000), ct),
-            events = await Rows(db, conn, f => f.Query("sales.order_event").Where("at_utc", ">=", since.AddMinutes(-5)).Select("invoice_no", "kind", "at_utc", "actor").Limit(50000), ct),
+            events = await EventRows(db, conn, since.AddMinutes(-5), ct),
             devices = await DevicesOf(control, cl.Id, ct),
             tickets = await Rows(db, conn, f => f.Query("sales.kitchen_ticket").Where("created_at_utc", ">=", since.AddMinutes(-5)).Select("invoice_no", "document_json", "created_at_utc").Limit(20000), ct),
         }, ct);
@@ -410,18 +411,23 @@ public static class AynEndpoints
                 var inv = L(s["invoice_no"]);
                 var placed = Dt(s["sold_at_utc"])!.Value;
                 var e = ev.GetValueOrDefault(inv, []);
-                DateTime? First(string kind) => e.Where(z => (string)z["kind"]! == kind).Select(z => Dt(z["at_utc"])).Min();
                 JsonNode? doc = null;
                 if (tk.TryGetValue(inv, out var t) && t["document_json"] is string j) { try { doc = JsonNode.Parse(j); } catch (JsonException) { } }
                 var kitchenSent = Parse(doc, "createdAt") ?? (tk.TryGetValue(inv, out var t2) ? Dt(t2["created_at_utc"]) : null);
-                var receipt = First("print_receipt"); var kitchenPrint = First("print_kitchen");
+                var receipt = e.Where(z => (string)z["kind"]! == "print_receipt" && z.Field("ok") is not false).Select(z => Dt(z["at_utc"])).Min();
+                var kitchenPrint = e.Where(z => (string)z["kind"]! == "print_kitchen" && z.Field("ok") is not false).Select(z => Dt(z["at_utc"])).Min();
                 var started = Parse(doc, "startedAt"); var ready = Parse(doc, "readyAt"); var collected = Parse(doc, "collectedAt");
                 var gap = Sec(prev, placed); prev = placed;
                 var src = PosApi.Features.SuperAdmin.ConsoleEndpoints.SourceOf(s);
                 var deviceId = src?["deviceId"]?.ToString();
                 var dev = deviceId is null ? null : names.GetValueOrDefault(deviceId);
-                var printEvents = e.Where(z => ((string)z["kind"]!).StartsWith("print_", StringComparison.Ordinal))
-                    .Select(z => new { kind = (string)z["kind"]! == "print_kitchen" ? "Kitchen" : "Receipt", at = Dt(z["at_utc"]), by = z["actor"] as string }).OrderBy(z => z.at).ToList();
+                var printEvents = e.Where(z => ((string)z["kind"]!).StartsWith("print_", StringComparison.Ordinal) || (string)z["kind"]! == "drawer_open")
+                    .Select(z => DeviceEvent(z)).OrderBy(z => z.at).ToList();
+                var receiptTries = printEvents.Where(z => z.kind == "Receipt").ToList();
+                var receiptOk = receiptTries.FirstOrDefault(z => z.ok);
+                var receiptLast = receiptOk ?? receiptTries.LastOrDefault();
+                var drawer = printEvents.Where(z => z.kind == "Drawer").ToList();
+                var drawerShown = drawer.FirstOrDefault(z => z.ok) ?? drawer.LastOrDefault();
                 return new
                 {
                     clientId = Id(x.Client.Id), client = x.Client.Name, invoiceNo = inv, orderNo = s["order_no"] is null ? (int?)null : Convert.ToInt32(s["order_no"]),
@@ -437,7 +443,20 @@ public static class AynEndpoints
                     channel = src?["channel"]?.ToString() ?? "web", deviceId,
                     device = (dev?["device_name"] as string) ?? (deviceId is null ? null : "Device " + deviceId[..Math.Min(6, deviceId.Length)]),
                     appVersion = (dev?["app_version"] as string) ?? (dev?["web_version"] as string),
-                    printed = printEvents.Count > 0, printLog = printEvents,
+                    printed = receiptOk is not null || printEvents.Any(z => z.kind != "Drawer" && z.ok), printLog = printEvents,
+                    /* The receipt: how long the till took (tap → paper), each step, and why it was slow or failed. */
+                    receipt = receiptLast is null ? null : new
+                    {
+                        receiptLast.ok, receiptLast.ms, receiptLast.steps, receiptLast.error, receiptLast.errorCode, receiptLast.via, receiptLast.printer,
+                        tries = receiptTries.Count, failedTries = receiptTries.Count(z => !z.ok), why = Why(receiptLast),
+                    },
+                    /* The cash drawer for this order: opened or not, how long it took. */
+                    drawer = drawerShown is null ? null : new
+                    {
+                        drawerShown.ok, drawerShown.ms, drawerShown.error, drawerShown.errorCode, drawerShown.via, drawerShown.at,
+                        afterPlaced = Sec(placed, drawerShown.at), tries = drawer.Count,
+                    },
+                    paidCash = s["document_json"] is string dj && dj.Contains("\"cash\"", StringComparison.Ordinal),
                 };
             });
         }).OrderByDescending(o => o.placedAt).ToList();
@@ -460,10 +479,146 @@ public static class AynEndpoints
             },
             perHourSeries = Enumerable.Range(0, 24).Select(h => new { hour = $"{h:00}:00", value = orders.Count(o => o.placedAt.AddHours(3).Hour == h) }),
             notPrinted = orders.Count(o => o.prints == 0),
+            /* Quick bill print: the till's own time from tap to paper, and the failures with their reasons. */
+            print = PrintSummary(orders.Where(o => o.receipt is not null).Select(o => (o.receipt!.ok, o.receipt.ms, o.receipt.errorCode, o.receipt.error, o.receipt.why))),
+            drawer = new
+            {
+                opened = orders.Count(o => o.drawer is { ok: true }),
+                failed = orders.Count(o => o.drawer is { ok: false }),
+                avgMs = orders.Where(o => o.drawer is { ok: true, ms: not null }).Select(o => (double)o.drawer!.ms!.Value).DefaultIfEmpty().Average() is var a && a > 0 ? Math.Round(a) : (double?)null,
+                cashWithoutDrawer = orders.Count(o => o.paidCash && o.drawer is null),
+                /* Opened without a sale ("no sale"): who, when, why. Shown so every opening of the cash drawer is accounted for. */
+                noSale = ok.SelectMany(x => x.Value.events.Where(z => L(z["invoice_no"]) == 0 && (string)z["kind"]! == "drawer_open")
+                    .Select(z => new { client = x.Client.Name, clientId = Id(x.Client.Id), at = Dt(z["at_utc"]), by = z["actor"] as string,
+                        ok = z.Field("ok") is not false, ms = z.Field("total_ms") is { } m ? Convert.ToInt32(m) : (int?)null,
+                        reason = z.Field("reason") as string, error = z.Field("error") as string, via = z.Field("via") as string }))
+                    .OrderByDescending(z => z.at).Take(100).ToList(),
+            },
             list = orders.Take(200),
             unreachable = failed,
         });
     }
+
+    /// <summary>Print and drawer events; on a client whose database has not taken the new columns yet, the old ones.</summary>
+    private static async Task<List<IDictionary<string, object?>>> EventRows(IDb db, DbConnection conn, DateTime since, CancellationToken ct)
+    {
+        try
+        {
+            return await Rows(db, conn, f => f.Query("sales.order_event").Where("at_utc", ">=", since)
+                .Select("invoice_no", "kind", "at_utc", "actor", "detail", "ok", "total_ms", "steps_json", "error", "error_code", "via", "reason", "device_id", "source").Limit(50000), ct);
+        }
+        catch (DbException)
+        {
+            return await Rows(db, conn, f => f.Query("sales.order_event").Where("at_utc", ">=", since).Select("invoice_no", "kind", "at_utc", "actor", "detail").Limit(50000), ct);
+        }
+    }
+
+    private sealed record DeviceEventRow(string kind, DateTime? at, string? by, bool ok, int? ms, Dictionary<string, double>? steps,
+        string? error, string? errorCode, string? via, string? printer, string? reason, string? source, string? deviceId);
+
+    private static DeviceEventRow DeviceEvent(IDictionary<string, object?> z)
+    {
+        var kind = (string)z["kind"]!;
+        Dictionary<string, double>? steps = null;
+        if (z.Field("steps_json") is string sj)
+            try { steps = JsonSerializer.Deserialize<Dictionary<string, double>>(sj); } catch (JsonException) { }
+        return new DeviceEventRow(
+            kind switch { "print_kitchen" => "Kitchen", "drawer_open" => "Drawer", "print_a4" => "A4", _ => "Receipt" },
+            Dt(z["at_utc"]), z["actor"] as string, z.Field("ok") is not false,
+            z.Field("total_ms") is { } m ? Convert.ToInt32(m, CultureInfo.InvariantCulture) : null, steps,
+            z.Field("error") as string, z.Field("error_code") as string, z.Field("via") as string,
+            z.Field("detail") as string, z.Field("reason") as string, z.Field("source") as string, z.Field("device_id") as string);
+    }
+
+    private static readonly Dictionary<string, string> StepNames = new(StringComparer.Ordinal)
+    {
+        ["save"] = "saving the sale on the server", ["lookup"] = "reading the business details and QR size",
+        ["render"] = "drawing the receipt", ["send"] = "sending to the printer", ["queue"] = "queuing for the cloud printer",
+        ["app"] = "the app printing", ["dialog"] = "the print dialog (waiting for the cashier)",
+        ["app.check"] = "the app checking the printer", ["app.draw"] = "the app drawing", ["app.send"] = "the printer printing",
+        ["app.measure"] = "measuring the layout", ["app.slowPath"] = "the slow (HTML) print path",
+    };
+
+    /// <summary>In words: why a print failed, or which step made it slow (over 1 s).</summary>
+    private static string? Why(DeviceEventRow e)
+    {
+        if (!e.ok) return $"Failed: {e.error ?? e.errorCode ?? "no reason given"}";
+        if (e.steps is null || e.steps.Count == 0 || e.ms is null or < 1000) return null;
+        var worst = e.steps.Where(kv => kv.Key != "app.slowPath").OrderByDescending(kv => kv.Value).First();
+        var hint = worst.Key switch
+        {
+            "save" => " — the server or the connection was slow",
+            "lookup" => " — the first print on this till, or the connection was slow",
+            "send" when e.via == "bluetooth" => " — Bluetooth printer far away or busy",
+            "send" when e.via == "network" => " — the printer on the Wi-Fi answered slowly",
+            "dialog" => " — the browser print dialog waits for the cashier: use a USB printer for instant printing",
+            "app.check" => " — the SUNMI printer was waking up or out of paper",
+            _ => "",
+        };
+        return $"Slow: {StepNames.GetValueOrDefault(worst.Key, worst.Key)} took {worst.Value:0} ms{hint}";
+    }
+
+    private static object PrintSummary(IEnumerable<(bool ok, int? ms, string? code, string? error, string? why)> receipts)
+    {
+        var list = receipts.ToList();
+        var ms = list.Where(r => r.ok && r.ms is not null).Select(r => (double)r.ms!.Value).OrderBy(v => v).ToList();
+        return new
+        {
+            measured = ms.Count, failed = list.Count(r => !r.ok),
+            medianMs = ms.Count == 0 ? (double?)null : ms[ms.Count / 2], p90Ms = ms.Count == 0 ? (double?)null : Pct(ms, 0.9),
+            underOneSecondPct = ms.Count == 0 ? (double?)null : Math.Round(100.0 * ms.Count(v => v < 1000) / ms.Count),
+            failures = list.Where(r => !r.ok).GroupBy(r => r.code ?? "FAILED")
+                .Select(gr => new { code = gr.Key, count = gr.Count(), example = gr.First().error }).OrderByDescending(x => x.count).ToList(),
+            slowReasons = list.Where(r => r.ok && r.why is not null).GroupBy(r => r.why!.Split(" took ")[0])
+                .Select(gr => new { reason = gr.Key, count = gr.Count() }).OrderByDescending(x => x.count).Take(5).ToList(),
+        };
+    }
+
+    /// <summary>
+    /// The API calls behind one order, for Ayn: every request this cashier's till made from just before the sale until
+    /// its last print or drawer event (save the sale, kitchen, print log…), each with its time, result and the SQL it ran.
+    /// </summary>
+    private static Task<IResult> OrderCallsAsync(ControlStore control, IDb db, long id, long invoiceNo, CancellationToken ct) =>
+        InClientAsync(control, db, id, ct, async (_, _) =>
+        {
+            await using var conn = await db.OpenAsync(ct);
+            var sale = (await Rows(db, conn, f => f.Query("sales.sale").Where("invoice_no", invoiceNo).Select("sold_at_utc", "cashier_name"), ct)).FirstOrDefault();
+            if (sale is null) return Fail(404, "not_found", "There is no order with that number.");
+            var placed = Dt(sale["sold_at_utc"])!.Value;
+            var events = (await EventRows(db, conn, placed.AddMinutes(-1), ct)).Where(z => L(z["invoice_no"]) == invoiceNo).Select(DeviceEvent).ToList();
+            var until = events.Select(e => e.at).Where(a => a is not null).DefaultIfEmpty(placed).Max()!.Value.AddSeconds(5);
+            if (until > placed.AddMinutes(10)) until = placed.AddMinutes(10);
+            var who = events.Select(e => e.by).FirstOrDefault(b => b is not null);
+            var calls = await Rows(db, conn, f =>
+            {
+                var q = f.Query("audit.request_timing").Where("occurred_at_utc", ">=", placed.AddSeconds(-30)).Where("occurred_at_utc", "<=", until);
+                if (who is not null) q = q.Where("username", who);
+                return q.Select("correlation_id", "http_method", "api_path", "total_ms", "database_ms", "query_count", "status_code", "succeeded", "error_message", "username", "occurred_at_utc")
+                    .OrderBy("occurred_at_utc").Limit(200);
+            }, ct);
+            var ids = calls.Select(c => (string)c["correlation_id"]!).Distinct().ToArray();
+            var queries = ids.Length == 0 ? [] : await Rows(db, conn, f => f.Query("audit.query_timing").WhereIn("correlation_id", ids)
+                .Select("correlation_id", "seq", "command_text", "duration_ms", "rows_affected").OrderBy("correlation_id").OrderBy("seq").Limit(2000), ct);
+            var byCorr = queries.GroupBy(q => (string)q["correlation_id"]!).ToDictionary(gr => gr.Key, gr => gr.ToList());
+            return Results.Ok(new
+            {
+                invoiceNo, placedAt = placed, cashier = sale["cashier_name"] as string,
+                events,
+                calls = calls.Select(c => new
+                {
+                    at = Dt(c["occurred_at_utc"]), method = c["http_method"] as string, path = c["api_path"] as string,
+                    ms = Convert.ToInt32(c["total_ms"], CultureInfo.InvariantCulture), databaseMs = Convert.ToInt32(c["database_ms"] ?? 0, CultureInfo.InvariantCulture),
+                    queryCount = Convert.ToInt32(c["query_count"] ?? 0, CultureInfo.InvariantCulture), status = Convert.ToInt32(c["status_code"], CultureInfo.InvariantCulture),
+                    ok = c["succeeded"] is true or 1 or (short)1, error = c["error_message"] as string, by = c["username"] as string,
+                    /* What ran in the database for this call (statement text only: values are parameters, never logged). */
+                    queries = byCorr.GetValueOrDefault((string)c["correlation_id"]!, []).Select(q => new
+                    {
+                        sql = q["command_text"] as string, ms = Convert.ToDouble(q["duration_ms"], CultureInfo.InvariantCulture),
+                        rows = q["rows_affected"] is null ? (int?)null : Convert.ToInt32(q["rows_affected"], CultureInfo.InvariantCulture),
+                    }),
+                }),
+            });
+        });
 
     /* ══════════════════════════════════════ sessions: open and close ══ */
 
