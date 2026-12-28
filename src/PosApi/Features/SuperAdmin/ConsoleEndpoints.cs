@@ -67,6 +67,7 @@ public static class ConsoleEndpoints
             {
                 businessType = (string)r["business_type"]!,
                 menu = JsonNode.Parse((string)r["menu_json"]!),
+                checkout = r.TryGetValue("checkout_json", out var cj) && cj is string cjs ? JsonNode.Parse(cjs) : null,
                 updatedAtUtc = r["updated_at_utc"],
                 updatedBy = r["updated_by"] as string,
             }));
@@ -79,11 +80,18 @@ public static class ConsoleEndpoints
             var clean = new JsonObject();
             foreach (var (key, value) in body.Menu ?? new Dictionary<string, bool>())
                 if (PosApi.Features.Access.BusinessEndpoints.MenuEntries.Contains(key)) clean[key] = value;
+            var checkout = PosApi.Features.Access.BusinessEndpoints.CleanCheckout(body.Checkout, out var checkoutError);
+            if (checkoutError is not null) return Results.ValidationProblem(new Dictionary<string, string[]> { ["checkout"] = [checkoutError] });
             await using var c = await control.OpenAsync(ct);
+            var old = (await control.Query(c).Query("control.type_menu").Where("business_type", type).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
             var values = new Dictionary<string, object?> { ["menu_json"] = clean.ToJsonString(), ["updated_at_utc"] = DateTime.UtcNow, ["updated_by"] = u.Username };
+            if (checkout is not null) values["checkout_json"] = checkout.ToJsonString();
             var n = await control.Query(c).Query("control.type_menu").Where("business_type", type).UpdateAsync(values, cancellationToken: ct);
             if (n == 0) { values["business_type"] = type; await control.Query(c).Query("control.type_menu").InsertAsync(values, cancellationToken: ct); }
-            var audit = await Record(control, null, "type.menu", string.Concat("Menu for type · ", type), null, null, null, u, h, ct);
+            var audit = await Record(control, null, "type.menu", string.Concat("Menu for type · ", type), old?["menu_json"] as string, clean.ToJsonString(), null, u, h, ct);
+            var oldCheckout = old is not null && old.TryGetValue("checkout_json", out var oc) ? oc as string : null;
+            if (checkout is not null && oldCheckout != checkout.ToJsonString())
+                await Record(control, null, "type.checkout", string.Concat("Checkout for type · ", type), oldCheckout ?? "recommended", checkout.ToJsonString(), null, u, h, ct);
             return Results.Ok(new { ok = true, audit });
         });
         g.MapPost("/clients", CreateAsync);
@@ -937,4 +945,4 @@ public static class ConsoleEndpoints
 }
 
 /// <summary>Ayn → Type menu: the menu for one kind of business.</summary>
-internal sealed record TypeMenuBody(string? BusinessType, Dictionary<string, bool>? Menu);
+internal sealed record TypeMenuBody(string? BusinessType, Dictionary<string, bool>? Menu, JsonObject? Checkout = null);

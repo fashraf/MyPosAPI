@@ -13,6 +13,38 @@ public static class BusinessEndpoints
 {
     /* Sign-up business types, and the menu entries an owner may switch on or off (FO src/config/menuByType.ts). */
     internal static readonly HashSet<string> MenuTypes = ["retail", "grocery", "restaurant", "cafe", "bakery", "barber", "salon", "laundry", "repair", "professional", "education", "wholesale", "other"];
+    /// <summary>
+    /// The checkout per kind of business (Ayn → Menu by business type → Checkout), read by POSMAIN with the menu.
+    /// Must match CheckoutRules in MyPOSFO src/config/menuByType.ts. Unknown keys and values are dropped.
+    /// </summary>
+    internal static JsonObject? CleanCheckout(JsonNode? node, out string? error)
+    {
+        error = null;
+        if (node is not JsonObject o) return null;
+        string? problem = null;
+        string? Req(string k)
+        {
+            var v = o[k]?.ToString();
+            if (v is null) return null;
+            if (v is "off" or "optional" or "required") return v;
+            problem = $"{k}: off, optional or required."; return null;
+        }
+        var clean = new JsonObject();
+        if (o["orderTypes"] is JsonArray arr)
+        {
+            var wanted = arr.Select(x => x?.ToString()).ToHashSet();
+            var types = new JsonArray();
+            foreach (var t in new[] { "dine_in", "takeaway", "delivery" }) if (wanted.Contains(t)) types.Add(t);
+            clean["orderTypes"] = types;
+            var def = o["defaultOrderType"]?.ToString();
+            if (def is not null && types.Count > 0 && !types.Any(t => t!.ToString() == def)) error = "The default order type must be one of the order types offered.";
+            if (def is not null) clean["defaultOrderType"] = def;
+        }
+        foreach (var k in new[] { "customer", "servedBy" }) if (Req(k) is { } v) clean[k] = v;
+        error ??= problem;
+        return clean;
+    }
+
     internal static readonly HashSet<string> MenuEntries = ["kitchen", "collection", "restaurant", "catalog", "inventory", "ingredients", "vendors", "customers", "discounts", "finance", "zatca", "bills", "devices"];
 
     public sealed record LogoBody(string? DataUrl);
@@ -68,9 +100,12 @@ public static class BusinessEndpoints
             if (tenant is null) return Results.Ok(new { businessType = (string?)null, typeMenu = (JsonNode?)null });
             await using var c = await control.OpenAsync(ct);
             var type = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id).Select("business_type").FirstOrDefaultAsync<string?>(cancellationToken: ct))?.Trim().ToLowerInvariant();
-            var json = type is null ? null : await control.Query(c).Query("control.type_menu").Where("business_type", type).Select("menu_json").FirstOrDefaultAsync<string?>(cancellationToken: ct);
-            /* typeMenu null = not set in Ayn yet: POSMAIN uses its built-in recommendation for the type. */
-            return Results.Ok(new { businessType = type, typeMenu = json is null ? null : JsonNode.Parse(json) });
+            var row = type is null ? null : (await control.Query(c).Query("control.type_menu").Where("business_type", type).GetAsync(cancellationToken: ct))
+                .Cast<IDictionary<string, object?>>().FirstOrDefault();
+            var json = row?["menu_json"] as string;
+            var checkout = row is not null && row.TryGetValue("checkout_json", out var cj) ? cj as string : null;
+            /* typeMenu / checkout null = not set in Ayn yet: POSMAIN uses its built-in recommendation for the type. */
+            return Results.Ok(new { businessType = type, typeMenu = json is null ? null : JsonNode.Parse(json), checkout = checkout is null ? null : JsonNode.Parse(checkout) });
         }).RequireAuthorization().RequireRateLimiting("standard").WithTags("Business");
 
         /* The menu per business type is set in Ayn → Type menu (POST /api/sa/type-menu). */
