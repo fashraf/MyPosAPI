@@ -589,6 +589,7 @@ try
     PosApi.Observability.ObservabilityEndpoints.MapObservabilityEndpoints(app);
     PosApi.Observability.AynEndpoints.MapAynEndpoints(app);
     PosApi.Features.SuperAdmin.ClientBusinessEndpoints.MapClientBusinessEndpoints(app);
+    PosApi.Features.SuperAdmin.MaintenanceEndpoints.MapMaintenanceEndpoints(app);
     PosApi.Features.Reports.ReportEndpoints.MapReportEndpoints(app);
     PosApi.Features.Backups.BackupEndpoints.MapBackupEndpoints(app);
     PosApi.Features.Settings.PlatformSettings.MapPlatformSettings(app);

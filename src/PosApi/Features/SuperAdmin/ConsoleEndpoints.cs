@@ -53,7 +53,6 @@ public static class ConsoleEndpoints
         g.MapGet("/clients/{id:long}/branches", BranchesAsync);
         g.MapGet("/clients/{id:long}/users", UsersAsync);
         g.MapGet("/clients/{id:long}/devices", (long id) => Results.Ok(Array.Empty<object>()));
-        g.MapGet("/clients/{id:long}/hardware", (long id) => Results.Ok(Array.Empty<object>()));
         g.MapGet("/clients/{id:long}/usage", UsageAsync);
         g.MapGet("/clients/{id:long}/subscription", SubscriptionAsync);
         g.MapGet("/clients/{id:long}/issues", (long id) => Results.Ok(Array.Empty<object>()));
