@@ -91,7 +91,7 @@ def main():
     s, d2 = call("POST", "/api/sa/devices", {**d, "clientId": "1", "branchName": "Main branch"}, token=at)
     check("picking a client in Edit assigns it", s == 200 and d2.get("clientId") == "1" and d2["status"] == "assigned", (s, d2))
     # Put it with the client: assign through the lifecycle (edit then move).
-    s, d3 = call("POST", "/api/sa/devices", {"serial": serial + "B", "name": "QA printer", "type": "Printer", "status": "assigned", "clientId": "1",
+    s, d3 = call("POST", "/api/sa/devices", {"serial": serial + "B", "name": "QA printer", "type": "Printer", "status": "assigned", "clientId": 1,
                                              "branchName": "Main branch", "purchasedOn": "2026-12-01", "warrantyEndsOn": "2027-02-01"}, token=at)
     check("a device can be added straight to a client", s == 200 and d3["status"] == "assigned" and d3["clientId"] == "1" and d3.get("clientName"), (s, d3))
     s, r = call("POST", f"/api/sa/devices/{d3['id']}/status", {"to": "active"}, token=at)

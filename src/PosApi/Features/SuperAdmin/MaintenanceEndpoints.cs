@@ -360,7 +360,7 @@ public static class MaintenanceEndpoints
         if (mac is not null && !Regex.IsMatch(mac, "^([0-9A-F]{2}:){5}[0-9A-F]{2}$")) errors["macAddress"] = ["A MAC address looks like A4:B2:19:C4:7E:01."];
         if (imei is not null && !Regex.IsMatch(imei, @"^\d{15}$")) errors["imei"] = ["An IMEI is 15 digits."];
         if (purchased is not null && warranty is not null && warranty < purchased) errors["warrantyEndsOn"] = ["Warranty ends before it was bought."];
-        long? tenant = S(b, "clientId", 20) is { } cs && long.TryParse(cs, out var tn) ? tn : null;
+        long? tenant = b["clientId"]?.ToString() is { Length: > 0 } cs && long.TryParse(cs, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tn) ? tn : null;
         var existingId = S(b, "id", 30) is { } ids ? ParseId(ids) : null;
         var existing = existingId is null ? null : (await ListAsync(control, null, ct, existingId)).FirstOrDefault();
         var status = existing?.Status ?? S(b, "status", 20) ?? "available";
