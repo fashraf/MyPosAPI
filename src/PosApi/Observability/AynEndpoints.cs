@@ -140,10 +140,10 @@ public static class AynEndpoints
 
     private static string Id(long v) => v.ToString(CultureInfo.InvariantCulture);
     private static long L(object? v) => v is null ? 0 : Convert.ToInt64(v, CultureInfo.InvariantCulture);
-    private static IResult Fail(int status, string code, string en) => Results.Json(new { code, message = en, messageEn = en }, statusCode: status);
+    internal static IResult Fail(int status, string code, string en) => Results.Json(new { code, message = en, messageEn = en }, statusCode: status);
 
     /// <summary>Runs one action inside one client's database (TenantContext set for its duration).</summary>
-    private static async Task<IResult> InClientAsync(ControlStore control, IDb db, long id, CancellationToken ct, Func<ClientRef, DbConnection?, Task<IResult>> work)
+    internal static async Task<IResult> InClientAsync(ControlStore control, IDb db, long id, CancellationToken ct, Func<ClientRef, DbConnection?, Task<IResult>> work)
     {
         var client = (await ClientsAsync(control, id, ct)).FirstOrDefault();
         if (client is null) return Fail(404, "not_found", "That client does not exist or is not set up yet.");
