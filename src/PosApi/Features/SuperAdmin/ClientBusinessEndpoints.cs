@@ -83,7 +83,7 @@ public static class ClientBusinessEndpoints
         v["nameEn"] ??= T("name"); v["nameAr"] ??= T("name_ar"); v["vatNumber"] ??= T("vat_number"); v["crNumber"] ??= T("cr_number"); v["city"] ??= T("city");
         v["contactName"] = T("contact_name"); v["contactEmail"] = T("contact_email"); v["contactPhone"] = T("contact_phone"); v["businessType"] = T("business_type");
         var updated = tenant.TryGetValue("updated_at_utc", out var u) && u is DateTime d ? d.Ticks : 0;
-        return (v, $"{rev}.{updated}", storeJson, rev);
+        return (v, string.Join(".", rev, updated), storeJson, rev);
     }
 
     private static Task<IResult> GetAsync(long id, ControlStore control, IDb db, CancellationToken ct) =>
