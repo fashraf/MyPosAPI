@@ -132,7 +132,7 @@ public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider s
     {
         Require(actor, "reports.view");
         var source = DataSources.Find(spec.Source) ?? throw new ReportProblem("bad_source", "Unknown data source.", "مصدر بيانات غير معروف.");
-        if (!actor.Can(source.Permission) && !actor.Can("reports.custom_manage"))
+        if (!actor.Can(source.Permission))
             throw new ReportDenied(source.Permission, $"Reading {source.En} needs the '{source.Permission}' permission.", $"قراءة {source.Ar} تحتاج صلاحية '{source.Permission}'.");
         var scope = actor.BranchScope;
         if (p.BranchId is { } b && scope is not null && !scope.Contains(b))

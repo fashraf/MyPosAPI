@@ -145,7 +145,7 @@ public static class ClientReportEndpoints
         var a = Actor(u, http);
         var l = Lang(lang, http);
         var orderTypes = await svc.OrderTypesAsync(ct);
-        return Results.Ok(DataSources.All.Where(s => a.Can(s.Permission) || a.Can("reports.custom_manage")).Select(s => new
+        return Results.Ok(DataSources.All.Where(s => a.Can(s.Permission)).Select(s => new
         {
             key = s.Key, name = l == "ar" ? s.Ar : s.En, dated = s.Dated,
             fields = s.Fields.Where(f => orderTypes || !f.OrderTypeOnly).Select(f => new { key = f.Key, label = l == "ar" ? f.Ar : f.En, type = f.TypeName }),
@@ -229,7 +229,7 @@ public static class ClientReportEndpoints
         if (string.IsNullOrWhiteSpace(b.Name) || b.Name.Trim().Length > 160) throw new ReportProblem("bad_name", "Give the report a name (up to 160 characters).", "أدخل اسماً للتقرير (حتى 160 حرفاً).");
         if ((b.Description?.Length ?? 0) > 600) throw new ReportProblem("bad_description", "Keep the description under 600 characters.", "اجعل الوصف أقل من 600 حرف.");
         var src = DataSources.Find(b.Spec?.Source) ?? throw new ReportProblem("bad_source", "Choose a data source.", "اختر مصدر البيانات.");
-        if (!a.Can(src.Permission) && !a.Can("reports.custom_manage"))
+        if (!a.Can(src.Permission))
             throw new ReportDenied(src.Permission, $"Reading {src.En} needs the '{src.Permission}' permission.", $"قراءة {src.Ar} تحتاج صلاحية '{src.Permission}'.");
         ReportEngine.Validate(b.Spec!, src, await svc.OrderTypesAsync(ct));
         return b.Spec!;
@@ -385,7 +385,7 @@ public static class ClientReportEndpoints
         var to = ScheduleClock.Check(b);
         var r = await svc.ResolveAsync(b.ReportKind, b.ReportKey, ct);
         /* The owner must be able to run the report now: source permission and branch. */
-        if (!a.Can(r.Source.Permission) && !a.Can("reports.custom_manage"))
+        if (!a.Can(r.Source.Permission))
             throw new ReportDenied(r.Source.Permission, $"Reading {r.Source.En} needs the '{r.Source.Permission}' permission.", $"قراءة {r.Source.Ar} تحتاج صلاحية '{r.Source.Permission}'.");
         if (b.BranchId is { } bid && a.BranchScope is { } scope && !scope.Contains(bid))
             throw new ReportDenied("branch", "You do not have access to this branch.", "ليست لديك صلاحية على هذا الفرع.");
@@ -510,7 +510,16 @@ public static class ClientReportEndpoints
         });
     }
 
-    internal static DateOnly? D(object? v) => v switch { DateTime d => DateOnly.FromDateTime(d), DateOnly d => d, _ => null };
+/// <summary>The data source behind a generic or saved report (a deleted saved report still has one).</summary>
+    private static async Task<DataSource?> SourceOfAsync(IDb db, System.Data.Common.DbConnection c, string kind, string key, CancellationToken ct)
+    {
+        if (kind == "generic") return GenericReports.Find(key) is { } g ? DataSources.Find(g.Spec.Source) : null;
+        if (!long.TryParse(key, out var rid)) return null;
+        var source = (await db.Query(c).Query("reports.custom_report").Where("report_id", rid).Select("source").GetAsync<string?>(cancellationToken: ct)).FirstOrDefault();
+        return DataSources.Find(source);
+    }
+
+        internal static DateOnly? D(object? v) => v switch { DateTime d => DateOnly.FromDateTime(d), DateOnly d => d, _ => null };
 
     /* ------------------------------------------------------------------ history and audit */
 
@@ -568,6 +577,11 @@ public static class ClientReportEndpoints
         try { ReportService.Require(a, "reports.history"); ReportService.Require(a, "reports.export"); }
         catch (ReportDenied d) { return Denied(svc, a, d, "history_download", id.ToString(CultureInfo.InvariantCulture)); }
         await using var c = await db.OpenAsync(ct);
+        /* A kept file holds the report's data: the person needs the data source's permission too, as when running it. */
+        var meta = (await db.Query(c).Query("reports.report_run").Where("run_id", id).Select("report_kind", "report_key").GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>().FirstOrDefault();
+        if (meta is not null && await SourceOfAsync(db, c, (string)meta["report_kind"]!, (string)meta["report_key"]!, ct) is { } src && !a.Can(src.Permission))
+            return Denied(svc, a, new ReportDenied(src.Permission, $"Reading {src.En} needs the '{src.Permission}' permission.", $"قراءة {src.Ar} تحتاج صلاحية '{src.Permission}'."), "history_download", id.ToString(CultureInfo.InvariantCulture));
         var row = (await db.Query(c).Query("reports.report_run").Where("run_id", id).Select("file_bytes", "file_name", "format", "branch_id", "report_name")
             .GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
         if (row?["file_bytes"] is not byte[] bytes || (row["branch_id"] is long b && a.BranchScope is { } s && !s.Contains(b)))

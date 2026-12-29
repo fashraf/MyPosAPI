@@ -274,6 +274,15 @@ def main():
         check("accountant cannot read the reports audit", s == 403, s)
         s, o = call("PUT", f"/api/reports/custom/{rid}", {"name": "hijack", "spec": src_spec}, token=acc)
         check("accountant cannot edit someone else's report", s == 403, (s, o))
+        s, srcs = call("GET", "/api/reports/sources", token=acc)
+        check("accountant's builder lists only data they may read", s == 200 and "employees" not in [x["key"] for x in srcs], [x["key"] for x in srcs] if s == 200 else s)
+        s, o = call("POST", "/api/reports/run", {"kind": "generic", "key": "employees_sales", "params": {"period": "today"}}, token=acc)
+        check("accountant cannot run a report on staff data (users.view)", s == 403, (s, o))
+        s, emp, _h = raw("POST", "/api/reports/export", {"kind": "generic", "key": "employees_sales", "params": {"period": "today"}, "format": "pdf"}, token=owner)
+        s, hh = call("GET", "/api/reports/history?key=employees_sales&trigger=export", token=owner)
+        kept = (hh.get("items") or [{}])[0].get("id")
+        s, f, _h = raw("GET", f"/api/reports/history/{kept}/file", token=acc)
+        check("accountant cannot download a kept file of staff data", s == 403, s)
 
     # ---------------- audit
     time.sleep(3)  # audit rows are written in the background
