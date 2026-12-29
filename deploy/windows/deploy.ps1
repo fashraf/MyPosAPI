@@ -6,6 +6,7 @@ param([Parameter(Mandatory)][string]$Env, [Parameter(Mandatory)][ValidateSet('we
 . "$PSScriptRoot\lib.ps1"
 Import-Module WebAdministration
 $c = Get-Cfg $Env
+if ($App -eq 'api') { Start-Database }
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $prev = Get-Current $c $App
 Log "Deploying $Env ${App}: $prev -> $Tag"

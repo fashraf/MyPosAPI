@@ -3,6 +3,7 @@
 param([Parameter(Mandatory)][string]$Env, [string]$Label = 'manual')
 . "$PSScriptRoot\lib.ps1"
 $c = Get-Cfg $Env
+Start-Database
 $psql = Join-Path $c.pgBin 'psql.exe'
 $env:PGPASSWORD = $c.dbPassword
 
