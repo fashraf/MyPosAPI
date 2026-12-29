@@ -260,6 +260,8 @@ try
     builder.Services.AddScoped<PosApi.Features.Backups.BackupSummary>();
     builder.Services.AddHostedService<PosApi.Features.Backups.BackupScheduler>();   // Ayn's off-server backups and their daily summary
     builder.Services.AddHostedService<PosApi.Features.Reports.ReportScheduler>();   // Ayn's scheduled platform report emails
+    builder.Services.AddScoped<PosApi.Features.Reports.ReportService>();
+    builder.Services.AddHostedService<PosApi.Features.Reports.ClientReportScheduler>();   // POSMAIN report schedules for every client
     builder.Services.AddHostedService<PosApi.Features.MenuAi.MenuWorker>();
     builder.Services.AddHostedService<PosApi.Features.Billing.BillingLaunch>();   // once: new plans, default reminders, existing clients
     builder.Services.AddSingleton<PosApi.Features.Billing.ReminderWorker>();
@@ -591,6 +593,7 @@ try
     PosApi.Features.SuperAdmin.ClientBusinessEndpoints.MapClientBusinessEndpoints(app);
     PosApi.Features.SuperAdmin.MaintenanceEndpoints.MapMaintenanceEndpoints(app);
     PosApi.Features.Reports.ReportEndpoints.MapReportEndpoints(app);
+    PosApi.Features.Reports.ClientReportEndpoints.MapClientReportEndpoints(app);
     PosApi.Features.Backups.BackupEndpoints.MapBackupEndpoints(app);
     PosApi.Features.Settings.PlatformSettings.MapPlatformSettings(app);
     PosApi.Features.Catalog.MenuImport.MapMenuImport(app);
