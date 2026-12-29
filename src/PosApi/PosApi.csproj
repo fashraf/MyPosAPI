@@ -13,9 +13,11 @@
 
   <ItemGroup>
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+    <PackageReference Include="ClosedXML" Version="0.104.2" />
     <PackageReference Include="Dapper" Version="2.1.35" />
     <PackageReference Include="MailKit" Version="4.16.0" />
     <PackageReference Include="Npgsql" Version="8.0.5" />
+    <PackageReference Include="QuestPDF" Version="2024.12.3" />
     <PackageReference Include="SqlKata" Version="2.4.0" />
     <PackageReference Include="SqlKata.Execution" Version="2.4.0" />
     <PackageReference Include="FluentMigrator.Runner" Version="6.2.0" />
@@ -43,5 +45,9 @@
   <ItemGroup>
     <!-- Terms of use v1.0 (Arabic and English): the first version, put in the control database on first use and edited in Ayn after that. -->
     <EmbeddedResource Include="Features/Legal/Seed/*.md" LogicalName="legal.%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Fonts for report PDFs (Noto Sans + Noto Sans Arabic, OFL). -->
+    <None Include="Assets/Fonts/*.ttf" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

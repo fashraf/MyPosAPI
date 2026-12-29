@@ -34,6 +34,9 @@ public sealed record NotificationSettings
 }
 
 /// <summary>Fallback platform email (Resend HTTP API) used only when Ayn has no SMTP account yet.</summary>
+/// <summary>A file sent with an email; with a ContentId it is shown inline (cid:ContentId), e.g. the business logo.</summary>
+public sealed record MailAttachment(string FileName, string ContentType, byte[] Data, string? ContentId = null);
+
 public sealed class EmailOptions
 {
     public string Provider { get; set; } = "resend";
@@ -142,7 +145,11 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
 
     /* ------------------------------------------------------------------ email */
 
-    public async Task<SendResult> EmailAsync(string evt, string to, string subject, string html, string? reference, CancellationToken ct)
+    public Task<SendResult> EmailAsync(string evt, string to, string subject, string html, string? reference, CancellationToken ct) =>
+        EmailAsync(evt, to, subject, html, reference, null, ct);
+
+    /// <summary>An email with files (a report's PDF or Excel) and inline images (a logo: cid:ContentId in the HTML).</summary>
+    public async Task<SendResult> EmailAsync(string evt, string to, string subject, string html, string? reference, IReadOnlyList<MailAttachment>? attachments, CancellationToken ct)
     {
         var watch = Stopwatch.StartNew();
         var a = await accounts.EffectiveAsync(TenantContext.Current?.Id, ct);
@@ -152,12 +159,12 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         else if (a is { Profile.EmailEnabled: true } && !string.IsNullOrWhiteSpace(a.Profile.SmtpHost))
         {
             provider = $"smtp:{a.Profile.SmtpHost} ({a.Source})";
-            result = await SmtpAsync(a, to, subject, html, ct);
+            result = await SmtpAsync(a, to, subject, html, attachments, ct);
         }
         else if (!string.IsNullOrWhiteSpace(fallback.Value.ApiKey))
         {
             provider = "resend-api";
-            result = await ResendAsync(to, subject, html, ct);
+            result = await ResendAsync(to, subject, html, attachments, ct);
         }
         else
         {
@@ -173,7 +180,7 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         return result;
     }
 
-    private static async Task<SendResult> SmtpAsync(EffectiveAccount a, string to, string subject, string html, CancellationToken ct)
+    private static async Task<SendResult> SmtpAsync(EffectiveAccount a, string to, string subject, string html, IReadOnlyList<MailAttachment>? files, CancellationToken ct)
     {
         var p = a.Profile;
         if (string.IsNullOrWhiteSpace(p.FromEmail)) return new(false, "failed", null, "The From address is missing in Ayn.");
@@ -184,7 +191,13 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
             msg.To.Add(MailboxAddress.Parse(to));
             if (!string.IsNullOrWhiteSpace(p.ReplyTo)) msg.ReplyTo.Add(MailboxAddress.Parse(p.ReplyTo));
             msg.Subject = subject;
-            msg.Body = new BodyBuilder { HtmlBody = html, TextBody = EmailTemplates.PlainText(html) }.ToMessageBody();
+            var body = new BodyBuilder { HtmlBody = html, TextBody = EmailTemplates.PlainText(html) };
+            foreach (var f in files ?? [])
+            {
+                var part = f.ContentId is null ? body.Attachments.Add(f.FileName, f.Data, ContentType.Parse(f.ContentType)) : body.LinkedResources.Add(f.FileName, f.Data, ContentType.Parse(f.ContentType));
+                if (f.ContentId is not null) part.ContentId = f.ContentId;
+            }
+            msg.Body = body.ToMessageBody();
             using var smtp = new SmtpClient { Timeout = 20000 };
             var security = p.SmtpSecurity switch { "starttls" => SecureSocketOptions.StartTls, "none" => SecureSocketOptions.None, _ => SecureSocketOptions.SslOnConnect };
             await smtp.ConnectAsync(p.SmtpHost!, p.SmtpPort ?? 465, security, ct);
@@ -198,14 +211,18 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         catch (Exception ex) { return new(false, "failed", null, $"Could not send through {p.SmtpHost}:{p.SmtpPort}: {ex.Message}"); }
     }
 
-    private async Task<SendResult> ResendAsync(string to, string subject, string html, CancellationToken ct)
+    private async Task<SendResult> ResendAsync(string to, string subject, string html, IReadOnlyList<MailAttachment>? files, CancellationToken ct)
     {
         var f = fallback.Value;
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Post, f.ApiUrl);
             req.Headers.Authorization = new("Bearer", f.ApiKey);
-            req.Content = JsonContent.Create(new { from = $"{f.FromName} <{f.From}>", to = new[] { to }, subject, html }, options: Json);
+            object payload = files is { Count: > 0 }
+                ? new { from = $"{f.FromName} <{f.From}>", to = new[] { to }, subject, html,
+                        attachments = files.Select(x => new { filename = x.FileName, content = Convert.ToBase64String(x.Data), content_id = x.ContentId }).ToArray() }
+                : new { from = $"{f.FromName} <{f.From}>", to = new[] { to }, subject, html };
+            req.Content = JsonContent.Create(payload, options: Json);
             using var res = await http.CreateClient("resend").SendAsync(req, ct);
             var body = await res.Content.ReadAsStringAsync(ct);
             if (!res.IsSuccessStatusCode) return new(false, "failed", null, $"Resend refused it ({(int)res.StatusCode}): {Trim(body, 600)}");
