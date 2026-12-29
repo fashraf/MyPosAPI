@@ -29,9 +29,10 @@ public sealed record ReportOutput(ReportResult Result, ResolvedReport Report, Da
 /// Runs reports for POSMAIN screens and schedules alike: resolves the report and its period, checks permissions and
 /// branches, loads the approved source, runs the engine, builds files, records the run (history) and audits it.
 /// </summary>
-public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider services, ILogger<ReportService> log)
+public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider services, ILogger<ReportService> log, IConfiguration config)
 {
     public const int MaxStoredFileBytes = 15 * 1024 * 1024;
+    public IConfiguration Config => config;
 
     /* ------------------------------------------------------------------ what can be run */
 

@@ -35,6 +35,9 @@ public sealed record NotificationSettings
 
 /// <summary>Fallback platform email (Resend HTTP API) used only when Ayn has no SMTP account yet.</summary>
 /// <summary>A file sent with an email; with a ContentId it is shown inline (cid:ContentId), e.g. the business logo.</summary>
+/// <summary>Who an email says it is from (reports: Nazad's no-reply address).</summary>
+public sealed record MailSender(string FromEmail, string FromName, string? ReplyTo = null);
+
 public sealed record MailAttachment(string FileName, string ContentType, byte[] Data, string? ContentId = null);
 
 public sealed class EmailOptions
@@ -149,10 +152,20 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         EmailAsync(evt, to, subject, html, reference, null, ct);
 
     /// <summary>An email with files (a report's PDF or Excel) and inline images (a logo: cid:ContentId in the HTML).</summary>
-    public async Task<SendResult> EmailAsync(string evt, string to, string subject, string html, string? reference, IReadOnlyList<MailAttachment>? attachments, CancellationToken ct)
+    public Task<SendResult> EmailAsync(string evt, string to, string subject, string html, string? reference, IReadOnlyList<MailAttachment>? attachments, CancellationToken ct) =>
+        EmailAsync(evt, to, subject, html, reference, attachments, null, ct);
+
+    /// <summary>
+    /// With <paramref name="sender"/>: always the platform's default account, from the given address (reports are
+    /// always sent from Nazad's no-reply address, never from a client's own mail server).
+    /// </summary>
+    public async Task<SendResult> EmailAsync(string evt, string to, string subject, string html, string? reference, IReadOnlyList<MailAttachment>? attachments,
+        MailSender? sender, CancellationToken ct)
     {
         var watch = Stopwatch.StartNew();
-        var a = await accounts.EffectiveAsync(TenantContext.Current?.Id, ct);
+        var a = await accounts.EffectiveAsync(sender is null ? TenantContext.Current?.Id : null, ct);
+        if (sender is not null && a is not null)
+            a = a with { Profile = a.Profile with { FromEmail = sender.FromEmail, FromName = sender.FromName, ReplyTo = sender.ReplyTo ?? a.Profile.ReplyTo } };
         SendResult result;
         string provider;
         if (!to.Contains('@')) { result = new(false, "failed", null, $"'{to}' is not an email address."); provider = "-"; }
@@ -164,7 +177,7 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         else if (!string.IsNullOrWhiteSpace(fallback.Value.ApiKey))
         {
             provider = "resend-api";
-            result = await ResendAsync(to, subject, html, attachments, ct);
+            result = await ResendAsync(to, subject, html, attachments, sender, ct);
         }
         else
         {
@@ -211,9 +224,10 @@ public sealed class Notifier(IDb db, IHttpClientFactory http, MessagingStore acc
         catch (Exception ex) { return new(false, "failed", null, $"Could not send through {p.SmtpHost}:{p.SmtpPort}: {ex.Message}"); }
     }
 
-    private async Task<SendResult> ResendAsync(string to, string subject, string html, IReadOnlyList<MailAttachment>? files, CancellationToken ct)
+    private async Task<SendResult> ResendAsync(string to, string subject, string html, IReadOnlyList<MailAttachment>? files, MailSender? sender, CancellationToken ct)
     {
         var f = fallback.Value;
+        if (sender is not null) f = new EmailOptions { ApiKey = f.ApiKey, ApiUrl = f.ApiUrl, From = sender.FromEmail, FromName = sender.FromName };
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Post, f.ApiUrl);

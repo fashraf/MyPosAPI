@@ -107,6 +107,8 @@ def sale_body(branch, item, order_type, unit):
 
 
 def main():
+    # Each run starts with today's report emails at zero (local database only).
+    sql("posmain_dev", "delete from core.notification_log where event like 'report.%'")
     owner = token_for(OWNER, OWNER_PASS)
     if not check("owner signs in", owner):
         return
@@ -227,6 +229,7 @@ def main():
         html = next((p.get_payload(decode=True).decode() for p in parts if p.get_content_type() == "text/html"), "")
         check("email has the PDF attached", any(n and n.endswith(".pdf") for n in names), names)
         check("email says Powered by Nazad and the period", "Powered by" in html and "Nazad" in html and "Records" in html, html[:300])
+        check("report email comes from no-reply@auth.nazadapp.com", "no-reply@auth.nazadapp.com" in (m.get("From") or ""), m.get("From"))
 
     # The scheduler on its own: make the weekly one due now.
     sql("posmain_dev", f"update reports.report_schedule set next_run_utc = (now() at time zone 'utc') - interval '1 minute' where schedule_id = {w['id']}")
@@ -239,6 +242,30 @@ def main():
         s, ws_ = call("GET", "/api/reports/schedules", token=owner)
         again = next((x for x in ws_ if x["id"] == w["id"]), {})
         check("next run moved forward after the run", again.get("lastRunUtc") and again.get("nextRunUtc") and again["nextRunUtc"] > again["lastRunUtc"], again)
+
+    # ---------------- send now by email, daily limit of 10 per client
+    s, q = call("GET", "/api/reports/email-quota", token=owner)
+    check("quota: 10 a day, 2 used by the schedule run", s == 200 and q["limit"] == 10 and q["sentToday"] >= 2 and q["from"] == "no-reply@auth.nazadapp.com", q)
+    before = mails()
+    body = {"kind": "generic", "key": "sales_daily", "params": {"period": "this_month"}, "format": "xlsx", "recipients": ["a1@alnoor.test", "a2@alnoor.test"], "lang": "en"}
+    s, sn = call("POST", "/api/reports/email", body, token=owner)
+    check("send now emails the report on screen", s == 200 and sn["status"] == "sent" and sn["sent"] == 2, (s, sn))
+    m = wait_mail(before, "Daily sales")
+    check("send-now email has the Excel file and the fixed sender", m is not None and any((x.get_filename() or "").endswith(".xlsx") for x in m.walk())
+          and "no-reply@auth.nazadapp.com" in (m.get("From") or ""), m and m.get("From"))
+    s, q = call("GET", "/api/reports/email-quota", token=owner)
+    left = q["left"]
+    s, o = call("POST", "/api/reports/email", {**body, "recipients": [f"x{i}@alnoor.test" for i in range(left + 1)]}, token=owner)
+    check("more recipients than left today is refused", s == 422 and o.get("code") == "email_limit", (s, o))
+    s, o = call("POST", "/api/reports/email", {**body, "recipients": [f"x{i}@alnoor.test" for i in range(left)]}, token=owner)
+    check("the rest of today's emails go out", s == 200 and o["sent"] == left and o["left"] == 0, (s, o))
+    s, o = call("POST", "/api/reports/email", {**body, "recipients": ["late@alnoor.test"]}, token=owner)
+    check("the 11th email of the day is refused", s == 422 and o.get("code") == "email_limit", (s, o))
+    s, o = call("POST", f"/api/reports/schedules/{sid}/status", {"status": "active"}, token=owner)
+    s, run2 = call("POST", f"/api/reports/schedules/{sid}/run", token=owner)
+    check("a schedule over the limit runs but sends nothing (email: limited)", s == 200 and run2.get("emailStatus") == "limited", (s, run2))
+    s, cat_q = call("GET", "/api/reports/catalog", token=owner)
+    check("catalog tells the screen what is left today", cat_q.get("email", {}).get("left") == 0, cat_q.get("email"))
 
     # ---------------- history
     s, hist = call("GET", "/api/reports/history", token=owner)

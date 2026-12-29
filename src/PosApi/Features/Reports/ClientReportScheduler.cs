@@ -9,6 +9,61 @@ using SqlKata.Execution;
 
 namespace PosApi.Features.Reports;
 
+/// <summary>
+/// Sends a report by email: always from Nazad's no-reply address (Reports:FromEmail, default no-reply@auth.nazadapp.com)
+/// through the platform's default account, and at most Reports:DailyEmailLimit (default 10) report emails a day per
+/// client (Riyadh day, every recipient counts as one email). Each recipient's result is kept on the run and audited.
+/// </summary>
+public static class ReportMailer
+{
+    public sealed record Result(string Status, int Sent, int Total, int LeftToday, string Detail);
+
+    public static int DailyLimit(IConfiguration? cfg) => Math.Max(0, cfg?.GetValue<int?>("Reports:DailyEmailLimit") ?? 10);
+
+    public static MailSender Sender(IConfiguration? cfg, string business) =>
+        new(cfg?["Reports:FromEmail"] is { Length: > 3 } f ? f : "no-reply@auth.nazadapp.com", string.IsNullOrWhiteSpace(business) ? "Nazad" : $"{business} via Nazad");
+
+    /// <summary>Report emails this client has sent today (Riyadh day).</summary>
+    public static async Task<int> SentTodayAsync(IDb db, CancellationToken ct)
+    {
+        var zone = Tz.Find("Asia/Riyadh");
+        var today = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone).Date;
+        var fromUtc = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(today, DateTimeKind.Unspecified), zone);
+        await using var c = await db.OpenAsync(ct);
+        return await db.Query(c).Query("core.notification_log").Where("channel", "email").WhereStarts("event", "report.").Where("status", "sent")
+            .Where("created_at_utc", ">=", fromUtc).CountAsync<int>(cancellationToken: ct);
+    }
+
+    public static async Task<Result> SendAsync(ReportOutput o, byte[] bytes, string file, string type, IEnumerable<string> recipients, string? scheduleName,
+        long runId, string evt, ReportActor actor, ReportService svc, Notifier notifier, IDb db, CancellationToken ct, IConfiguration? cfg = null)
+    {
+        cfg ??= svc.Config;
+        var to = recipients.Select(r => r.Trim()).Where(r => r.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var limit = DailyLimit(cfg);
+        var left = Math.Max(0, limit - await SentTodayAsync(db, ct));
+        var files = new List<MailAttachment> { new(file, type, bytes) };
+        var logo = o.Header.Logo is { Length: > 0 and < 2_000_000 };
+        if (logo) files.Add(new("logo.png", "image/png", o.Header.Logo!, "logo"));
+        var (subject, html) = ReportEmail.Build(o, file, logo, scheduleName);
+        var sender = Sender(cfg, o.Header.Business);
+        var results = new List<string>();
+        int sent = 0, limited = 0;
+        foreach (var r in to)
+        {
+            if (left <= 0) { limited++; results.Add($"{r}: not sent (daily limit of {limit} report emails reached)"); continue; }
+            var res = await notifier.EmailAsync(evt, r, subject, html, $"report-run-{runId}", files, sender, ct);
+            if (res.Ok) { sent++; left--; }
+            results.Add(res.Ok ? $"{r}: sent" : $"{r}: failed ({res.Error})");
+        }
+        var status = sent == to.Count ? "sent" : limited == to.Count ? "limited" : sent == 0 && limited == 0 ? "failed" : "partial";
+        var detail = string.Join("; ", results);
+        await svc.SetEmailAsync(runId, status, detail, ct);
+        svc.Audit(actor, sent > 0 ? "reports.email_sent" : limited > 0 ? "reports.email_limit" : "reports.email_failed", "report_run", runId.ToString(CultureInfo.InvariantCulture),
+            $"{o.Header.Title} · {sent}/{to.Count} delivered" + (limited > 0 ? $" · {limited} over the daily limit of {limit}" : ""), sent == to.Count ? "success" : "failure");
+        return new Result(status, sent, to.Count, left, detail);
+    }
+}
+
 /// <summary>One run of a client's schedule: run the report as its owner, keep the file, email it, record how it went.</summary>
 public static class ScheduledDelivery
 {
@@ -59,25 +114,10 @@ public static class ScheduledDelivery
             svc.Audit(actor, trigger == "manual" ? "reports.schedule_run_now" : "reports.scheduled_run", "report_schedule", id.ToString(CultureInfo.InvariantCulture),
                 $"{name} · {o.PeriodLabel} · {o.Result.RowCount} rows · run {runId}", branchId: p.BranchId?.ToString(CultureInfo.InvariantCulture));
 
-            /* Email: the file attached, the logo inline; each recipient tracked. */
-            var files = new List<MailAttachment> { new(file, type, bytes) };
-            var logo = o.Header.Logo is { Length: > 0 and < 2_000_000 };
-            if (logo) files.Add(new("logo.png", "image/png", o.Header.Logo!, "logo"));
-            var (subject, html) = ReportEmail.Build(o, file, logo, name);
-            var results = new List<string>();
-            var sent = 0;
-            foreach (var to in ((string)row["recipients"]!).Split(',', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var r = await notifier.EmailAsync("report.scheduled", to, subject, html, $"report-run-{runId}", files, ct);
-                if (r.Ok) sent++;
-                results.Add(r.Ok ? $"{to}: sent" : $"{to}: failed ({r.Error})");
-            }
-            var total = results.Count;
-            var emailStatus = sent == total ? "sent" : sent == 0 ? "failed" : "partial";
-            await svc.SetEmailAsync(runId, emailStatus, string.Join("; ", results), ct);
-            svc.Audit(actor, sent > 0 ? "reports.email_sent" : "reports.email_failed", "report_run", runId.ToString(CultureInfo.InvariantCulture),
-                $"{name} · {sent}/{total} delivered", sent == total ? "success" : "failure");
-            await MarkAsync(db, id, emailStatus == "sent" ? "success" : emailStatus == "partial" ? "email_partial" : "email_failed", ct);
+            var mail = await ReportMailer.SendAsync(o, bytes, file, type, ((string)row["recipients"]!).Split(',', StringSplitOptions.RemoveEmptyEntries), name,
+                runId, "report.scheduled", actor, svc, notifier, db, ct);
+            var emailStatus = mail.Status;
+            await MarkAsync(db, id, emailStatus switch { "sent" => "success", "partial" => "email_partial", "limited" => "email_limit", _ => "email_failed" }, ct);
             return new Outcome(runId, "success", o.Result.RowCount, emailStatus, null);
         }
         catch (Exception e) when (e is ReportProblem or ReportDenied or System.Data.Common.DbException or InvalidOperationException or IOException)
