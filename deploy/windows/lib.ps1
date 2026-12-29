@@ -18,6 +18,8 @@ function Get-Cfg([string]$Env) {
 function Resolve-DbName($c) {
   $psql = Join-Path $c.pgBin 'psql.exe'
   if (-not (Test-Path $psql)) { return $c.database }
+  # Every script reads the config first, so a stopped database is started here, before the first connection.
+  Start-Database
   $env:PGPASSWORD = $c.dbPassword
   $names = & $psql -h localhost -U $c.dbUser -d postgres -tAc "SELECT datname FROM pg_database WHERE lower(datname) = lower('$($c.database)')" 2>&1
   $code = $LASTEXITCODE; Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue
