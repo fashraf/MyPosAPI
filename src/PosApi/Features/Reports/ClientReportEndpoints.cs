@@ -20,6 +20,7 @@ public static class ClientReportEndpoints
     public sealed record CustomBody(string Name, string? Description, ReportSpec Spec);
     public sealed record EnabledBody(bool Enabled);
     public sealed record StatusBody(string Status);
+    public sealed record EmailBody(string Kind, string Key, ReportParams? Params, Dictionary<string, string>? Quick, string? Lang, string? Format, string[] Recipients);
 
     public static void MapClientReportEndpoints(this IEndpointRouteBuilder app)
     {
@@ -30,6 +31,8 @@ public static class ClientReportEndpoints
         g.MapPost("/run", RunAsync);
         g.MapPost("/export", ExportAsync);
         g.MapPost("/print", PrintAsync);
+        g.MapPost("/email", EmailNowAsync);
+        g.MapGet("/email-quota", QuotaAsync);
 
         g.MapGet("/custom", CustomListAsync);
         g.MapGet("/custom/{id:long}", CustomGetAsync);
@@ -116,7 +119,7 @@ public static class ClientReportEndpoints
 
     /* ------------------------------------------------------------------ catalog */
 
-    private static async Task<IResult> CatalogAsync(ReportService svc, ICurrentUser u, HttpContext http, string? lang, CancellationToken ct)
+    private static async Task<IResult> CatalogAsync(ReportService svc, IDb db, ICurrentUser u, HttpContext http, string? lang, CancellationToken ct)
     {
         var a = Actor(u, http);
         var l = Lang(lang, http);
@@ -137,6 +140,7 @@ public static class ClientReportEndpoints
             categories = GenericReports.Categories.Select(c => new { key = c.Key, name = l == "ar" ? c.Ar : c.En }),
             reports, orderTypes, periods = ReportService.Periods, timeZones = Tz.Supported,
             can = mine.Where(a.Can).ToArray(),
+            email = await Quota(db, svc, ct),
         });
     }
 
@@ -200,6 +204,47 @@ public static class ClientReportEndpoints
             var id = await svc.RecordRunAsync(r, o, "export", a, null, "success", null, format, (bytes, name), b.Params, started, o.DurationMs, ct);
             svc.Audit(a, "reports.export", r.Kind + "_report", r.Key, $"{o.Header.Title} · {format} · {o.PeriodLabel} · {o.Result.RowCount} rows · run {id}", branchId: b.Params?.BranchId?.ToString(CultureInfo.InvariantCulture));
             return Results.File(bytes, type, name);
+        });
+    }
+
+    /* ------------------------------------------------------------------ send now by email */
+
+    private static async Task<object> Quota(IDb db, ReportService svc, CancellationToken ct)
+    {
+        var limit = ReportMailer.DailyLimit(svc.Config);
+        var sent = await ReportMailer.SentTodayAsync(db, ct);
+        return new { limit, sentToday = sent, left = Math.Max(0, limit - sent), from = ReportMailer.Sender(svc.Config, "").FromEmail };
+    }
+
+    private static async Task<IResult> QuotaAsync(IDb db, ReportService svc, CancellationToken ct) => Results.Ok(await Quota(db, svc, ct));
+
+    /// <summary>Email the report as it is on screen (same filters) to the given people, now.</summary>
+    private static Task<IResult> EmailNowAsync(EmailBody b, IDb db, ReportService svc, Notifier notifier, ICurrentUser u, HttpContext http, CancellationToken ct)
+    {
+        var a = Actor(u, http);
+        return Guard(svc, a, "email", b.Key, async () =>
+        {
+            ReportService.Require(a, "reports.export");
+            var to = ScheduleClock.Check(new ScheduleBody(b.Kind, b.Key, null, "daily", null, null, null, null, null, null, null, null, null, null, b.Recipients, b.Format, b.Lang));
+            var limit = ReportMailer.DailyLimit(svc.Config);
+            var left = limit - await ReportMailer.SentTodayAsync(db, ct);
+            if (left <= 0)
+                throw new ReportProblem("email_limit", $"Today's limit of {limit} report emails is used up. Try again tomorrow, or download the file.",
+                    $"تم استخدام الحد اليومي ({limit}) لرسائل التقارير. حاول غداً أو نزّل الملف.");
+            if (to.Count > left)
+                throw new ReportProblem("email_limit", $"Only {left} more report email{(left == 1 ? "" : "s")} can be sent today (limit {limit} a day). Remove some recipients.",
+                    $"يمكن إرسال {left} رسالة تقرير فقط اليوم (الحد {limit} يومياً). احذف بعض المستلمين.");
+            var format = b.Format == "xlsx" ? "xlsx" : "pdf";
+            var started = DateTime.UtcNow;
+            var req = new RunBody(b.Kind, b.Key, null, b.Params, b.Quick, b.Lang, format);
+            var r = await ResolveBody(svc, req, a, ct);
+            var o = await svc.RunAsync(r, Spec(r, req), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct);
+            var (bytes, name, type) = ReportService.File(o, format);
+            var runId = await svc.RecordRunAsync(r, o, "email", a, null, "success", null, format, (bytes, name), b.Params, started, o.DurationMs, ct);
+            svc.Audit(a, "reports.email_now", r.Kind + "_report", r.Key, $"{o.Header.Title} · {o.PeriodLabel} · to {string.Join(", ", to)} · run {runId}",
+                branchId: b.Params?.BranchId?.ToString(CultureInfo.InvariantCulture));
+            var m = await ReportMailer.SendAsync(o, bytes, name, type, to, null, runId, "report.send_now", a, svc, notifier, db, ct);
+            return Results.Ok(new { runId, status = m.Status, sent = m.Sent, total = m.Total, left = m.LeftToday, limit, detail = m.Detail });
         });
     }
 
@@ -545,7 +590,7 @@ public static class ClientReportEndpoints
         if (kind is "generic" or "custom") q = q.Where("report_kind", kind);
         if (!string.IsNullOrWhiteSpace(key)) q = q.Where("report_key", key);
         if (status is "success" or "failed") q = q.Where("status", status);
-        if (trigger is "manual" or "scheduled" or "export" or "print") q = q.Where("trigger", trigger);
+        if (trigger is "manual" or "scheduled" or "export" or "print" or "email") q = q.Where("trigger", trigger);
         if (scheduleId is { } sid) q = q.Where("schedule_id", sid);
         if (from is { } f) q = q.Where("started_at_utc", ">=", f.ToDateTime(TimeOnly.MinValue).AddHours(-3));
         if (to is { } t) q = q.Where("started_at_utc", "<", t.AddDays(1).ToDateTime(TimeOnly.MinValue).AddHours(-3));
