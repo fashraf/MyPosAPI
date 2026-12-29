@@ -31,6 +31,26 @@ function Resolve-DbName($c) {
 }
 function Log($t) { Write-Host ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $t) }
 
+# The local PostgreSQL service: started if it stopped (2026-12-29 staging: "connection refused" on 5432 after the
+# service stopped, so every deploy and the health check failed), and set to start with Windows.
+function Start-Database([int]$Wait = 60) {
+  $svc = Get-Service -Name 'postgresql*' -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $svc) { return }
+  if ($svc.StartType -ne 'Automatic') {
+    Set-Service -Name $svc.Name -StartupType Automatic -ErrorAction SilentlyContinue
+    Log "Database service $($svc.Name) now starts with Windows (was $($svc.StartType))."
+  }
+  if ($svc.Status -ne 'Running') {
+    Log "Database service $($svc.Name) is $($svc.Status) - starting it."
+    Start-Service -Name $svc.Name -ErrorAction SilentlyContinue
+    try { $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds($Wait)) } catch { Log "Database service did not start: $($_.Exception.Message)" }
+  }
+  for ($i = 0; $i -lt [Math]::Max(1, $Wait / 2); $i++) {
+    try { $t = New-Object Net.Sockets.TcpClient; $t.Connect('127.0.0.1', 5432); $t.Close(); return } catch { Start-Sleep -Seconds 2 }
+  }
+  Log "The database is still not accepting connections on port 5432."
+}
+
 # Current release tags, from the folders the "current" links point to.
 function Get-Current($c, [string]$App) {
   $cur = Join-Path $c.base "$App\current"
