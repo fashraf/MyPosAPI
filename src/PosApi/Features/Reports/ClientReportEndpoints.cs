@@ -582,7 +582,8 @@ public static class ClientReportEndpoints
         try { ReportService.Require(a, "reports.audit"); }
         catch (ReportDenied d) { return Denied(svc, a, d, "audit", null); }
         await using var c = await db.OpenAsync(ct);
-        var q = db.Query(c).Query("audit.audit_entry").Where("module", "reports");
+        /* The module's own events (reports.*), not the generic request log for /api/reports. */
+        var q = db.Query(c).Query("audit.audit_entry").Where("module", "reports").WhereStarts("action", "reports.");
         if (!string.IsNullOrWhiteSpace(action)) q = q.Where("action", action);
         if (!string.IsNullOrWhiteSpace(result)) q = q.Where("result", result);
         var p = Math.Max(1, page ?? 1);
