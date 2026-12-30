@@ -214,6 +214,7 @@ public sealed class PlatformReport(ControlStore control, IDb db)
         }
         sb
           .Append("<div style=\"font-size:11px;color:#9ca3af;margin-top:14px\">Built in ").Append(N(d.BuildMs)).Append(" ms. Change who gets this and when in Ayn → Administrator → Email reports.</div>")
+          .Append("<div style=\"font-size:12px;color:#6b7280;margin-top:10px;text-align:center\">Powered by <b>Nazad</b> · مقدم من نزاد</div>")
           .Append("</td></tr></table></td></tr></table></body></html>");
         var parts = new List<string>();
         if (Has("sales")) parts.Add("SAR " + Sar(d.SalesH));
