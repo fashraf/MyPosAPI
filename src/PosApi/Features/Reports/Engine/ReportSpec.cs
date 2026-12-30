@@ -33,13 +33,27 @@ public sealed record ReportParams(DateTime? From = null, DateTime? To = null, lo
 
 public enum FieldType { Text, Number, Money, Date, DateTime, Bool }
 
-public sealed record FieldDef(string Key, string En, string Ar, FieldType Type, bool OrderTypeOnly = false)
+/// <summary>
+/// What a number means, which decides how it adds up (NREP-01). Measure: amounts and quantities, summed. Strict: a sum
+/// that is unknown when any part is unknown (profit when a cost was never recorded). Identifier: invoice and order
+/// numbers, counted, never summed. Dimension: hour, day, a label to group by, never summed. NonAdditive: unit prices,
+/// percentages, running balances, never summed. Ratio: Num / Den worked out again at every level (average order =
+/// sales / orders), never an average of averages.
+/// </summary>
+public enum FieldKind { Measure, Strict, Identifier, Dimension, NonAdditive, Ratio }
+
+public sealed record FieldDef(string Key, string En, string Ar, FieldType Type, bool OrderTypeOnly = false, FieldKind? Kind = null,
+    string? Num = null, string? Den = null, decimal Scale = 1m)
 {
     public string TypeName => Type switch
     {
         FieldType.Money => "money", FieldType.Number => "number", FieldType.Date => "date", FieldType.DateTime => "datetime", FieldType.Bool => "bool", _ => "text",
     };
     public bool Numeric => Type is FieldType.Number or FieldType.Money;
+    public FieldKind Role => Kind ?? (Numeric ? FieldKind.Measure : FieldKind.Dimension);
+    /// <summary>Summing it means something (amounts, quantities).</summary>
+    public bool Additive => Numeric && Role is FieldKind.Measure or FieldKind.Strict;
+    public string RoleName => Role.ToString().ToLowerInvariant();
 }
 
 /// <summary>A report the caller can't run as asked: says which part and why, in both languages.</summary>

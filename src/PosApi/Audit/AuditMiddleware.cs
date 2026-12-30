@@ -91,7 +91,7 @@ public sealed class AuditMiddleware
             /* Record the failure, then let it propagate. Swallowing it here
                would turn a 500 into a silent success. */
             error = ex.Message;
-            Audit(context, current, path, correlationId, currentPage, previousPage, ex.Message, 500);
+            Audit(context, current, path, correlationId, currentPage, previousPage, ex.Message, 500, queries);
             throw;
         }
         finally
@@ -120,13 +120,13 @@ public sealed class AuditMiddleware
         if (error is null)
         {
             Audit(context, current, path, correlationId, currentPage, previousPage,
-                  null, context.Response.StatusCode);
+                  null, context.Response.StatusCode, queries);
         }
     }
 
     private void Audit(
         HttpContext context, ICurrentUser current, string path, string correlationId,
-        string currentPage, string previousPage, string? error, int status)
+        string currentPage, string previousPage, string? error, int status, PosApi.Data.Profiling.RequestQueryLog? queries = null)
     {
         var method = context.Request.Method;
         var isWrite = method is "POST" or "PUT" or "PATCH" or "DELETE";
@@ -142,7 +142,7 @@ public sealed class AuditMiddleware
             Action = ActionFor(path, method, status),
             Module = ModuleFor(path),
             EntityType = EntityTypeFor(path),
-            EntityId = context.Items["AuditEntityId"] as string,
+            EntityId = context.Items["AuditEntityId"] as string ?? RouteId(context),
             ApiPath = path,
             HttpMethod = method,
             CurrentPage = NullIfEmpty(currentPage),
@@ -160,8 +160,39 @@ public sealed class AuditMiddleware
             IpAddress = context.Connection.RemoteIpAddress?.ToString(),
             UserAgent = Truncate(context.Request.Headers.UserAgent.ToString(), 400),
             CorrelationId = correlationId,
-            Changes = ChangeRecorder.Existing(context)?.Changes ?? []
+            Changes = ChangeRecorder.Existing(context)?.Changes is { Count: > 0 } recorded ? recorded : WritesOf(queries)
         });
+    }
+
+    /// <summary>The record a call was about, from its route ({id}, {itemId}, {saleId}…), when the endpoint did not say.</summary>
+    private static string? RouteId(HttpContext context)
+    {
+        foreach (var (key, value) in context.Request.RouteValues)
+            if (key.EndsWith("id", StringComparison.OrdinalIgnoreCase) && value is not null && value.ToString() is { Length: > 0 and <= 64 } v) return v;
+        return null;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex WriteSql = new(
+        @"^\s*(?:WITH\b.*?\)\s*)?(INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO)\s+""?([A-Za-z_][\w]*)""?\s*\.\s*""?([A-Za-z_][\w]*)""?",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// NQA-16: what a call wrote, from the statements it actually ran, when the endpoint recorded nothing itself, so a
+    /// create is never described as "only read data". One line per table and operation, with the rows affected; values
+    /// are not copied (they may be personal or secret).
+    /// </summary>
+    private static IReadOnlyList<AuditChange> WritesOf(PosApi.Data.Profiling.RequestQueryLog? queries)
+    {
+        if (queries is null) return [];
+        return queries.Entries
+            .Select(q => (Q: q, M: WriteSql.Match(q.CommandText)))
+            .Where(x => x.M.Success && !x.M.Groups[2].Value.Equals("audit", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(x => (Op: x.M.Groups[1].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0].ToUpperInvariant(), Schema: x.M.Groups[2].Value, Table: x.M.Groups[3].Value))
+            .Select(g => new AuditChange
+            {
+                SchemaName = g.Key.Schema, TableName = g.Key.Table, Operation = g.Key.Op,
+                RowsAffected = g.Sum(x => Math.Max(0, x.Q.RowsAffected)),
+            }).ToList();
     }
 
     private static string ActionFor(string path, string method, int status)

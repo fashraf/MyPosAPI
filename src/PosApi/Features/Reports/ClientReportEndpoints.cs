@@ -32,6 +32,7 @@ public static class ClientReportEndpoints
         g.MapPost("/export", ExportAsync);
         g.MapPost("/print", PrintAsync);
         g.MapPost("/email", EmailNowAsync);
+        g.MapPost("/options", OptionsAsync);
         g.MapGet("/email-quota", QuotaAsync);
 
         g.MapGet("/custom", CustomListAsync);
@@ -83,7 +84,7 @@ public static class ClientReportEndpoints
     private static object Json(ReportOutput o) => new
     {
         title = o.Header.Title, business = o.Header.Business, branch = o.Header.Branch, period = o.PeriodLabel,
-        generatedAt = o.Header.GeneratedLocal.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture),
+        generatedAt = o.Header.GeneratedLocal.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), zone = o.Header.Zone, filters = o.Header.Filters, runId = o.Header.RunId,
         columns = Columns(o.Result),
         rows = o.Result.Rows.Select(r => new { kind = r.Kind, group = r.Group, cells = r.Cells.Select(Cell) }),
         totals = o.Result.Totals?.Select(Cell), rowCount = o.Result.RowCount, truncated = o.Result.Truncated, durationMs = o.DurationMs,
@@ -97,8 +98,8 @@ public static class ClientReportEndpoints
         _ => v,
     };
 
-    private static ReportSpec Spec(ResolvedReport r, RunBody b) =>
-        ReportService.WithQuick(b.Kind == "adhoc" ? b.Spec! : r.Spec, b.Quick);
+    /* Quick filters are passed apart, so the run can check them and list them on the report (NREP-08). */
+    private static ReportSpec Spec(ResolvedReport r, RunBody b) => b.Kind == "adhoc" ? b.Spec! : r.Spec;
 
     private static async Task<ResolvedReport> ResolveBody(ReportService svc, RunBody b, ReportActor a, CancellationToken ct)
     {
@@ -165,14 +166,16 @@ public static class ClientReportEndpoints
         {
             var started = DateTime.UtcNow;
             var r = await ResolveBody(svc, b, a, ct);
-            var o = await svc.RunAsync(r, Spec(r, b), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct);
+            var o = await svc.RunAsync(r, Spec(r, b), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct, quick: b.Quick);
             /* Previews in the builder are not history; running a saved or generic report is. */
+            long? runId = null;
             if (b.Kind != "adhoc")
             {
                 var id = await svc.RecordRunAsync(r, o, "manual", a, null, "success", null, null, null, b.Params, started, o.DurationMs, ct);
+                runId = id;
                 svc.Audit(a, "reports.run", r.Kind + "_report", r.Key, $"{o.Header.Title} · {o.PeriodLabel} · {o.Result.RowCount} rows · run {id}", branchId: b.Params?.BranchId?.ToString(CultureInfo.InvariantCulture));
             }
-            return Results.Ok(Json(o));
+            return Results.Ok(Json(o with { Header = o.Header with { RunId = runId } }));
         });
     }
 
@@ -183,8 +186,9 @@ public static class ClientReportEndpoints
         {
             var started = DateTime.UtcNow;
             var r = await ResolveBody(svc, b, a, ct);
-            var o = await svc.RunAsync(r, Spec(r, b), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct);
-            await svc.RecordRunAsync(r, o, "print", a, null, "success", null, null, null, b.Params, started, o.DurationMs, ct);
+            var o = await svc.RunAsync(r, Spec(r, b), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct, quick: b.Quick);
+            var printId = await svc.RecordRunAsync(r, o, "print", a, null, "success", null, null, null, b.Params, started, o.DurationMs, ct);
+            o = o with { Header = o.Header with { RunId = printId } };
             svc.Audit(a, "reports.print", r.Kind + "_report", r.Key, $"{o.Header.Title} · {o.PeriodLabel} · {o.Result.RowCount} rows", branchId: b.Params?.BranchId?.ToString(CultureInfo.InvariantCulture));
             return Results.Ok(Json(o));
         });
@@ -196,14 +200,33 @@ public static class ClientReportEndpoints
         return Guard(svc, a, "export", b.Key, async () =>
         {
             ReportService.Require(a, "reports.export");
-            var format = b.Format == "xlsx" ? "xlsx" : "pdf";
+            var format = b.Format is "xlsx" or "csv" ? b.Format : "pdf";
             var started = DateTime.UtcNow;
             var r = await ResolveBody(svc, b, a, ct);
-            var o = await svc.RunAsync(r, Spec(r, b), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct);
+            var o = await svc.RunAsync(r, Spec(r, b), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct, quick: b.Quick);
+            /* NREP-09: recorded first, so the file carries its own run number, generated time and time zone. */
+            var id = await svc.RecordRunAsync(r, o, "export", a, null, "success", null, format, null, b.Params, started, o.DurationMs, ct);
+            o = o with { Header = o.Header with { RunId = id } };
             var (bytes, name, type) = ReportService.File(o, format);
-            var id = await svc.RecordRunAsync(r, o, "export", a, null, "success", null, format, (bytes, name), b.Params, started, o.DurationMs, ct);
+            await svc.AttachFileAsync(id, format, bytes, name, ct);
             svc.Audit(a, "reports.export", r.Kind + "_report", r.Key, $"{o.Header.Title} · {format} · {o.PeriodLabel} · {o.Result.RowCount} rows · run {id}", branchId: b.Params?.BranchId?.ToString(CultureInfo.InvariantCulture));
             return Results.File(bytes, type, name);
+        });
+    }
+
+    public sealed record OptionsBody(string Kind, string Key, string Field, ReportParams? Params, string? Lang);
+
+    /// <summary>NREP-08: the values a quick filter can take (branches, cashiers, methods…) from this report's own data and
+    /// scope, so people choose from a list instead of typing (and nothing they may not see is offered).</summary>
+    private static Task<IResult> OptionsAsync(OptionsBody b, ReportService svc, ICurrentUser u, HttpContext http, CancellationToken ct)
+    {
+        var a = Actor(u, http);
+        return Guard(svc, a, "options", b.Key, async () =>
+        {
+            var r = await svc.ResolveAsync(b.Kind, b.Key, ct);
+            if (r.Source.Field(b.Field) is null) throw new ReportProblem("bad_filter", "Unknown filter.", "فلتر غير معروف.");
+            var values = await svc.OptionsAsync(r, b.Field, b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), ct);
+            return Results.Ok(values);
         });
     }
 
@@ -234,13 +257,15 @@ public static class ClientReportEndpoints
             if (to.Count > left)
                 throw new ReportProblem("email_limit", $"Only {left} more report email{(left == 1 ? "" : "s")} can be sent today (limit {limit} a day). Remove some recipients.",
                     $"يمكن إرسال {left} رسالة تقرير فقط اليوم (الحد {limit} يومياً). احذف بعض المستلمين.");
-            var format = b.Format == "xlsx" ? "xlsx" : "pdf";
+            var format = b.Format is "xlsx" or "csv" ? b.Format : "pdf";
             var started = DateTime.UtcNow;
             var req = new RunBody(b.Kind, b.Key, null, b.Params, b.Quick, b.Lang, format);
             var r = await ResolveBody(svc, req, a, ct);
-            var o = await svc.RunAsync(r, Spec(r, req), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct);
+            var o = await svc.RunAsync(r, Spec(r, req), b.Params ?? new(null, null, null, null), a, Lang(b.Lang, http), null, ct, quick: b.Quick);
+            var runId = await svc.RecordRunAsync(r, o, "email", a, null, "success", null, format, null, b.Params, started, o.DurationMs, ct);
+            o = o with { Header = o.Header with { RunId = runId } };
             var (bytes, name, type) = ReportService.File(o, format);
-            var runId = await svc.RecordRunAsync(r, o, "email", a, null, "success", null, format, (bytes, name), b.Params, started, o.DurationMs, ct);
+            await svc.AttachFileAsync(runId, format, bytes, name, ct);
             svc.Audit(a, "reports.email_now", r.Kind + "_report", r.Key, $"{o.Header.Title} · {o.PeriodLabel} · to {string.Join(", ", to)} · run {runId}",
                 branchId: b.Params?.BranchId?.ToString(CultureInfo.InvariantCulture));
             var m = await ReportMailer.SendAsync(o, bytes, name, type, to, null, runId, "report.send_now", a, svc, notifier, db, ct);
@@ -632,7 +657,10 @@ public static class ClientReportEndpoints
         if (row?["file_bytes"] is not byte[] bytes || (row["branch_id"] is long b && a.BranchScope is { } s && !s.Contains(b)))
             return Results.Json(ApiError.Create("not_found", "That file is not kept.", "هذا الملف غير محفوظ."), statusCode: 404);
         svc.Audit(a, "reports.download", "report_run", id.ToString(CultureInfo.InvariantCulture), $"{row["report_name"]} · {row["file_name"]}");
-        return Results.File(bytes, row["format"] as string == "xlsx" ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" : "application/pdf", row["file_name"] as string);
+        return Results.File(bytes, (row["format"] as string) switch
+        {
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "csv" => "text/csv; charset=utf-8", _ => "application/pdf",
+        }, row["file_name"] as string);
     }
 
     private static async Task<IResult> AuditAsync(IDb db, ReportService svc, ICurrentUser u, HttpContext http, string? action, string? result, int? page, CancellationToken ct)

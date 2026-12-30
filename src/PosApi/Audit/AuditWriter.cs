@@ -96,8 +96,18 @@ public sealed class AuditDrainService : BackgroundService
                             (@UserId, @Username, @RoleId, @Action, @Module, @EntityType, @EntityId,
                              @ApiPath, @HttpMethod, @CurrentPage, @PreviousPage, @BranchId,
                              @OldValue, @NewValue, @Details, @Result, @StatusCode, @ErrorMessage,
-                             @IpAddress, @UserAgent, @CorrelationId, CURRENT_TIMESTAMP)
-                        """, "audit_id"), entry);
+                             @IpAddress, @UserAgent, @CorrelationId, @OccurredAtUtc)
+                        """, "audit_id"), new
+                        {
+                            entry.UserId, entry.Username, entry.RoleId, entry.Action, entry.Module, entry.EntityType, entry.EntityId,
+                            entry.ApiPath, entry.HttpMethod, entry.CurrentPage, entry.PreviousPage, entry.BranchId,
+                            entry.OldValue, entry.NewValue, entry.Details, entry.Result, entry.StatusCode, entry.ErrorMessage,
+                            entry.IpAddress, entry.UserAgent, entry.CorrelationId,
+                            /* NQA-16 / NREP-08: CURRENT_TIMESTAMP into a column without a time zone stored the database server's
+                               local clock (Riyadh), and every screen then added 3 hours again (audit 09:44 vs history 06:44,
+                               "in 3 hours"). The UTC instant now comes from here. */
+                            OccurredAtUtc = entry.OccurredAtUtc ?? DateTime.UtcNow,
+                        });
 
                     /* SCOPE_IDENTITY, so these attach to this entry rather than
                        whatever anyone else inserted most recently. */

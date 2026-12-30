@@ -21,7 +21,7 @@ public static class CatalogEndpoints
 
         g.MapGet("/items", ListAsync).RequireAuthorization(PermissionPolicy.For("products.view"));
         g.MapGet("/items/{itemId:long}", GetAsync).RequireAuthorization(PermissionPolicy.For("products.view"));
-        g.MapPost("/items", (JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct) => SaveAsync(null, body, db, numbers, user, ct))
+        g.MapPost("/items", (JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, HttpContext http, CancellationToken ct) => SaveAsync(null, body, db, numbers, user, ct, http))
             .RequireAuthorization(PermissionPolicy.For("products.create"));
         g.MapPut("/items/{itemId:long}", (long itemId, JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct) => SaveAsync(itemId, body, db, numbers, user, ct))
             .RequireAuthorization(PermissionPolicy.For("products.edit"));
@@ -71,7 +71,7 @@ public static class CatalogEndpoints
     }
 
     /// <summary>Create or replace an item with the whole document the editor produced.</summary>
-    private static async Task<IResult> SaveAsync(long? itemId, JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct)
+    private static async Task<IResult> SaveAsync(long? itemId, JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct, HttpContext? http = null)
     {
         /* A new item gets the next integer id; an id the client made up locally (not a number) is ignored. */
         long id = itemId ?? (long.TryParse(TenantSeeder.S(body, "id"), out var given) ? given : 0);
@@ -101,6 +101,8 @@ public static class CatalogEndpoints
             else await q.Query("core.catalog_item").InsertAsync(row, tx);
             return 0;
         }, ct);
+        /* NQA-16: the audit names the record that was created. */
+        if (http is not null) http.Items["AuditEntityId"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return await GetAsync(id, db, ct);
     }
 

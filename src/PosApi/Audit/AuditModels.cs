@@ -45,6 +45,8 @@ public sealed record AuditEntry
     public string? IpAddress { get; init; }
     public string? UserAgent { get; init; }
     public string? CorrelationId { get; init; }
+    /** When it happened (UTC). Set when the entry is made, so a queued write keeps the true time. */
+    public DateTime? OccurredAtUtc { get; init; } = DateTime.UtcNow;
 
     /** What this call changed. Written after the entry, against its identity. */
     public IReadOnlyList<AuditChange> Changes { get; init; } = [];

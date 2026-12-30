@@ -39,8 +39,8 @@ public static class ScheduleClock
         Time(b.RunTime);
         if (b.EndsOn is { } e && b.StartsOn is { } s && e < s)
             throw new ReportProblem("bad_dates", "The end date is before the start date.", "تاريخ الانتهاء قبل تاريخ البدء.");
-        if (b.Format is not (null or "pdf" or "xlsx"))
-            throw new ReportProblem("bad_format", "Choose PDF or Excel.", "اختر PDF أو Excel.");
+        if (b.Format is not (null or "pdf" or "xlsx" or "csv"))
+            throw new ReportProblem("bad_format", "Choose PDF, Excel or CSV.", "اختر PDF أو Excel أو CSV.");
         if (b.Period is not null && !ReportService.Periods.Contains(b.Period))
             throw new ReportProblem("bad_period", "Choose the period each run covers.", "اختر الفترة التي يغطيها كل تشغيل.");
         if (b.TimeZone is not null && !Tz.Supported.Contains(b.TimeZone))
