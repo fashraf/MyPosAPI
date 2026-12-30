@@ -221,13 +221,37 @@ public static class DataSources
         M("total", "Line total (incl. VAT)", "إجمالي السطر (شامل الضريبة)"), M("net", "Net sales (excl. VAT)", "صافي المبيعات (بدون الضريبة)"), M("vat", "VAT", "الضريبة"),
         SM("cost", "Cost", "التكلفة"), B("cost_known", "Cost recorded", "التكلفة مسجلة"), SM("profit", "Gross profit (excl. VAT)", "الربح الإجمالي (بدون الضريبة)"),
         RP("margin_pct", "Gross margin %", "هامش الربح %", "profit", "net"),
+        T("bundle", "In bundle", "ضمن الباقة"),
     ], async c =>
     {
         var branches = await BranchesAsync(c);
         var sales = (await SalesAsync(c, withDocument: false)).ToDictionary(s => s.SaleId);
         var lines = await InChunksAsync(c, "sales.sale_line", "sale_id", sales.Keys, "sale_id", "line_no", "item_id", "name_ar", "name_en", "quantity", "unit_price_h", "unit_cost_h",
             "discount_h", "line_total_h", "options_text", "details_json");
-        var items = (await InChunksAsync(c, "core.catalog_item", "item_id", lines.Where(l => l["item_id"] is not null).Select(l => H(l, "item_id")), "item_id", "sku", "category_id", "kind", "cost_h"))
+        /* R2-03 / K-01: a bundle sold with its parts' shares (allocatedH) is reported as its parts — each service or
+           product with its own quantity, share of the line, net, VAT and cost — and never also as the bundle, so nothing
+           is counted twice. The bundle's name stays on each part ("In bundle"). Older bundles without shares stay one line. */
+        static List<(long ItemId, string En, string Ar, decimal Qty, long Weight, long UnitCost)>? Parts(IDictionary<string, object?> l)
+        {
+            if (S(l, "details_json") is not { Length: > 0 } json || !json.Contains("allocatedH", StringComparison.Ordinal)) return null;
+            try
+            {
+                if (JsonNode.Parse(json)?["components"] is not JsonArray arr || arr.Count == 0) return null;
+                var parts = new List<(long, string, string, decimal, long, long)>();
+                foreach (var cmp in arr.OfType<JsonObject>())
+                {
+                    if (cmp["allocatedH"] is null || !long.TryParse(cmp["itemId"]?.ToString(), out var id)) return null;
+                    parts.Add((id, cmp["nameEn"]?.ToString() ?? "", cmp["nameAr"]?.ToString() ?? "", cmp["quantity"]?.GetValue<decimal>() ?? 1m,
+                        Math.Max(0, cmp["allocatedH"]!.GetValue<long>()), cmp["unitCostH"]?.GetValue<long>() ?? 0));
+                }
+                return parts;
+            }
+            catch (Exception e) when (e is JsonException or FormatException or InvalidOperationException) { return null; }
+        }
+        var partsOf = lines.ToDictionary(l => (H(l, "sale_id"), H(l, "line_no")), Parts);
+        var itemIds = lines.Where(l => l["item_id"] is not null).Select(l => H(l, "item_id"))
+            .Concat(partsOf.Values.Where(p => p is not null).SelectMany(p => p!.Select(x => x.ItemId))).Distinct();
+        var items = (await InChunksAsync(c, "core.catalog_item", "item_id", itemIds, "item_id", "sku", "category_id", "kind", "cost_h"))
             .ToDictionary(r => H(r, "item_id"));
         /* NREP-02: each line's share of its invoice's net (excl. VAT) and VAT, so profit is never taken on VAT; the invoice's
            own net and VAT are split by line value, and the last line takes the halalas left so lines add up exactly. */
@@ -249,7 +273,46 @@ public static class DataSources
         }
         var cats = (await c.Q.Query("core.category").GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>()
             .ToDictionary(r => H(r, "category_id"), r => (c.Lang == "ar" ? S(r, "name_ar") : S(r, "name_en")) ?? S(r, "name_en") ?? "");
-        return lines.Select(l =>
+        static long[] Split(long amount, IReadOnlyList<long> weights)
+        {
+            var total = weights.Sum();
+            var w = total > 0 ? weights : weights.Select(_ => 1L).ToList();
+            total = w.Sum();
+            var exact = w.Select(x => (decimal)amount * x / total).ToArray();
+            var parts = exact.Select(x => (long)Math.Floor(x)).ToArray();
+            var left = amount - parts.Sum();
+            foreach (var i in exact.Select((x, i) => (Frac: x - Math.Floor(x), i)).OrderByDescending(t => t.Frac).ThenBy(t => t.i).Select(t => t.i))
+            { if (left <= 0) break; parts[i]++; left--; }
+            return parts;
+        }
+        IEnumerable<Dictionary<string, object?>> Expand(IDictionary<string, object?> l, Dictionary<string, object?> whole)
+        {
+            var parts = partsOf[(H(l, "sale_id"), H(l, "line_no"))];
+            if (parts is null) { whole["bundle"] = ""; yield return whole; yield break; }
+            var weights = parts.Select(p => p.Weight).ToList();
+            var totals = Split(H(l, "line_total_h"), weights); var discounts = Split(H(l, "discount_h"), weights);
+            var nets = Split((long)whole["net"]!, weights); var vats = Split((long)whole["vat"]!, weights);
+            var lineQty = Dec(l, "quantity");
+            for (var i = 0; i < parts.Count; i++)
+            {
+                var p = parts[i];
+                var item = items.GetValueOrDefault(p.ItemId);
+                var row = new Dictionary<string, object?>(whole);
+                var qty = p.Qty * lineQty;
+                var unitCost = p.UnitCost > 0 ? p.UnitCost : item is null ? 0 : H(item, "cost_h");
+                long? cost = unitCost > 0 ? (long)Math.Round(unitCost * qty, MidpointRounding.AwayFromZero) : null;
+                row["bundle"] = whole["item"]; row["item"] = c.Lang == "ar" && p.Ar.Length > 0 ? p.Ar : p.En;
+                row["kind"] = Kind(c, item is null ? null : S(item, "kind")); row["sku"] = item is null ? "" : S(item, "sku") ?? "";
+                row["category"] = item is not null && item["category_id"] is not null ? cats.GetValueOrDefault(H(item, "category_id"), Uncategorized(c)) : Uncategorized(c);
+                row["quantity"] = qty; row["unit_price"] = qty > 0 ? (long)Math.Round(totals[i] / qty, MidpointRounding.AwayFromZero) : totals[i];
+                row["discount"] = discounts[i]; row["total"] = totals[i]; row["net"] = nets[i]; row["vat"] = vats[i];
+                row["cost"] = cost; row["cost_known"] = cost is not null; row["profit"] = cost is null ? null : nets[i] - cost;
+                yield return row;
+            }
+        }
+        return lines.SelectMany(l => Expand(l, LineRow(l))).ToList();
+
+        Dictionary<string, object?> LineRow(IDictionary<string, object?> l)
         {
             var s = sales[H(l, "sale_id")];
             var row = SaleBase(c, s, branches);
@@ -267,7 +330,7 @@ public static class DataSources
             row["quantity"] = qty; row["unit_price"] = H(l, "unit_price_h"); row["discount"] = H(l, "discount_h"); row["total"] = H(l, "line_total_h");
             row["net"] = net; row["vat"] = vat; row["cost"] = cost; row["cost_known"] = cost is not null; row["profit"] = cost is null ? null : net - cost;
             return row;
-        }).ToList();
+        }
     });
 
     public static readonly DataSource Payments = new("payments", "Payments", "المدفوعات", "sales.view", true,
@@ -297,9 +360,36 @@ public static class DataSources
         N("note_count", "Credit notes", "الإشعارات"), T("note_no", "Credit note", "الإشعار الدائن"), T("invoice_no", "Invoice", "الفاتورة"), DT("issued_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"),
         T("month", "Month", "الشهر"), T("branch", "Branch", "الفرع"), T("method", "Refunded as", "طريقة الاسترداد"), M("subtotal", "Subtotal", "المجموع قبل الضريبة"),
         M("tax", "VAT", "الضريبة"), M("total", "Total refunded", "إجمالي المسترد"), T("reason", "Reason", "السبب"), T("issued_by", "Issued by", "أصدره"),
+        T("type", "Type", "النوع"),
     ], async c =>
     {
         var branches = await BranchesAsync(c);
+        /* R2-04 root cause: a full cancellation's credit note is numbered and reported to ZATCA from the sale itself
+           (zatca.cancelNoteNo); it never had a row in sales.credit_note, so this report could not see it. Both kinds are
+           listed, each with its type, so returns and cancellations reconcile with ZATCA Detail. */
+        var voided = (await c.Scope(c.Q.Query("sales.sale").Where("status", "voided").Where("voided_at_utc", ">=", c.FromUtc).Where("voided_at_utc", "<", c.ToUtc))
+            .Select("sale_id", "invoice_no", "branch_id", "voided_at_utc", "voided_by", "void_reason", "subtotal_h", "tax_h", "total_h", "document_json")
+            .OrderBy("voided_at_utc").Limit(SourceLimit).GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>().ToList();
+        var voidPays = (await InChunksAsync(c, "sales.sale_payment", "sale_id", voided.Select(v => H(v, "sale_id")), "sale_id", "method", "amount_h"))
+            .GroupBy(p => H(p, "sale_id")).ToDictionary(g => g.Key, g => g.Select(p => S(p, "method")).Distinct().ToList());
+        var cancels = voided.Select(v =>
+        {
+            var local = Local(U(v, "voided_at_utc")!.Value);
+            long? noteNo = null;
+            if (S(v, "document_json") is { Length: > 0 } doc)
+                try { noteNo = (long?)JsonNode.Parse(doc)?["zatca"]?["cancelNoteNo"]; } catch (JsonException) { } catch (FormatException) { } catch (InvalidOperationException) { }
+            var methods = voidPays.GetValueOrDefault(H(v, "sale_id")) ?? [];
+            return new Dictionary<string, object?>
+            {
+                ["note_no"] = noteNo?.ToString(CultureInfo.InvariantCulture) ?? "", ["note_count"] = 1m,
+                ["invoice_no"] = H(v, "invoice_no").ToString(CultureInfo.InvariantCulture),
+                ["issued_at"] = local, ["date"] = DateOnly.FromDateTime(local), ["month"] = local.ToString("yyyy-MM", CultureInfo.InvariantCulture),
+                ["branch"] = branches.GetValueOrDefault(H(v, "branch_id"), ""),
+                ["method"] = methods.Count > 1 ? L(c, "Split", "مجزأ") : Method(c, methods.FirstOrDefault()),
+                ["subtotal"] = H(v, "subtotal_h"), ["tax"] = H(v, "tax_h"), ["total"] = H(v, "total_h"), ["reason"] = S(v, "void_reason") ?? "",
+                ["issued_by"] = S(v, "voided_by") ?? "", ["type"] = L(c, "Cancellation", "إلغاء"),
+            };
+        });
         var notes = (await c.Scope(c.Q.Query("sales.credit_note").Where("issued_at_utc", ">=", c.FromUtc).Where("issued_at_utc", "<", c.ToUtc))
             .OrderBy("issued_at_utc").Limit(SourceLimit).GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>().ToList();
         var invoices = (await InChunksAsync(c, "sales.sale", "sale_id", notes.Select(n => H(n, "sale_id")), "sale_id", "invoice_no")).ToDictionary(r => H(r, "sale_id"), r => H(r, "invoice_no"));
@@ -314,8 +404,9 @@ public static class DataSources
                 ["branch"] = branches.GetValueOrDefault(H(n, "branch_id"), ""),
                 ["method"] = n["cash_refund_h"] is not null && H(n, "cash_refund_h") > 0 && H(n, "cash_refund_h") < H(n, "total_h") ? L(c, "Split", "مجزأ") : Method(c, S(n, "refund_method")),
                 ["subtotal"] = H(n, "subtotal_h"), ["tax"] = H(n, "tax_h"), ["total"] = H(n, "total_h"), ["reason"] = S(n, "reason") ?? "", ["issued_by"] = S(n, "issued_by") ?? "",
+                ["type"] = L(c, "Return", "مرتجع"),
             };
-        }).ToList();
+        }).Concat(cancels).OrderBy(r => (DateTime)r["issued_at"]!).ToList();
     });
 
     public static readonly DataSource Products = new("products", "Products and services", "الأصناف والخدمات", "products.view", true,

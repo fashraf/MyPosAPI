@@ -95,10 +95,10 @@ public static class OrderTimelineEndpoints
 
             var doc = CatalogEndpoints.Parse(sale["document_json"]) ?? new JsonObject();
             var steps = new List<Step>();
-            void Add(string kind, object? at, string? detail = null, string? actor = null)
+            void Add(string kind, object? at, string? detail = null, string? actor = null, bool failed = false)
             {
                 var when = At(at);
-                if (when is not null) steps.Add(new Step(kind, when.Value, detail, actor));
+                if (when is not null) steps.Add(new Step(kind, when.Value, detail, actor, failed));
             }
 
             Add("placed", sale["sold_at_utc"], Str(doc, "orderType"), (string?)sale["cashier_name"]);
@@ -122,7 +122,8 @@ public static class OrderTimelineEndpoints
                 var detail = (string?)e["detail"];
                 if (failed) detail = $"FAILED: {e.Field("error") ?? "unknown"}{(detail is null ? "" : $" ({detail})")}";
                 else if (e.Field("total_ms") is { } ms) detail = $"{detail}{(detail is null ? "" : " · ")}{Convert.ToInt32(ms)} ms";
-                Add((string)e["kind"]!, e["at_utc"], detail, (string?)e["actor"]);
+                /* R2-08: a failed device action is marked as failed, so the screen never says "opened" for a drawer that did not. */
+                Add((string)e["kind"]!, e["at_utc"], detail, (string?)e["actor"], failed);
             }
 
             if ((string)sale["status"]! == "voided")
@@ -139,7 +140,7 @@ public static class OrderTimelineEndpoints
                 kitchenStatus = ticket is null ? null : (string?)ticket["status"],
                 steps = ordered.Select((s, i) => new
                 {
-                    s.Kind, atUtc = s.At, s.Detail, s.Actor,
+                    s.Kind, atUtc = s.At, s.Detail, s.Actor, failed = s.Failed,
                     secondsFromPrevious = i == 0 ? (double?)null : Math.Round((s.At - ordered[i - 1].At).TotalSeconds),
                 }),
                 totalSeconds = ordered.Count > 1 ? Math.Round((ordered[^1].At - ordered[0].At).TotalSeconds) : 0,
@@ -147,7 +148,7 @@ public static class OrderTimelineEndpoints
         });
     }
 
-    private sealed record Step(string Kind, DateTime At, string? Detail, string? Actor);
+    private sealed record Step(string Kind, DateTime At, string? Detail, string? Actor, bool Failed = false);
 
     private static string? Str(JsonObject o, string key) => o[key] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;
 
