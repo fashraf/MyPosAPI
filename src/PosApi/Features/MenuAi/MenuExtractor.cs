@@ -129,7 +129,7 @@ public static partial class MenuExtractor
                 var code = (int)res.StatusCode;
                 var (c, en, retry) = code switch
                 {
-                    401 or 403 => ("ai_key_refused", "The Anthropic key was refused. Check Ayn → Settings → AI.", false),
+                    401 or 403 => ("ai_key_refused", "Reading the file is not available right now (platform setting). Try again later, or use Excel.", false),
                     429 or 529 or 503 => ("ai_busy", "The AI service is busy.", true),
                     >= 500 => ("ai_failed", "The AI service had an error.", true),
                     _ => ("ai_rejected", "The AI service could not read this file.", false),

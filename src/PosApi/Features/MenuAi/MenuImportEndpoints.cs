@@ -90,7 +90,7 @@ public static class MenuImportEndpoints
 
         var used = await MenuStore.UsedAsync(db, ct);
         var eff = await AiMenuSettings.EffectiveAsync(control, tenant.Id, used, ct);
-        if (!eff.Enabled) return Fail(409, "ai_off", MenuWorker.ReasonText(eff.Reason) + " Excel and manual entry still work.", "قراءة القوائم بالذكاء الاصطناعي غير متاحة. ما زال بإمكانك استخدام Excel أو الإدخال اليدوي.");
+        if (!eff.Enabled) return Fail(409, "ai_off", MenuWorker.ReasonText(eff.Reason), "قراءة الصور وملفات PDF غير متاحة الآن. ما زال بإمكانك استخدام Excel أو كتابة الأصناف.");
         if (used + files.Count > eff.MaxUploads)
             return Fail(409, "allowance_used", $"{used} of {eff.MaxUploads} files are used; {Math.Max(0, eff.MaxUploads - used)} left. Remove some files, or use Excel or manual entry.",
                 $"تم استخدام {used} من {eff.MaxUploads} ملفًا؛ المتبقي {Math.Max(0, eff.MaxUploads - used)}. استخدم Excel أو الإدخال اليدوي.");

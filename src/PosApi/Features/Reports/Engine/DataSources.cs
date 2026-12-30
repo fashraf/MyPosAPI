@@ -56,6 +56,28 @@ public static class DataSources
     private static FieldDef DT(string k, string en, string ar) => new(k, en, ar, FieldType.DateTime);
     private static FieldDef B(string k, string en, string ar) => new(k, en, ar, FieldType.Bool);
     private static FieldDef OT() => new("order_type", "Order type", "نوع الطلب", FieldType.Text, OrderTypeOnly: true);
+    /* NREP-01: how each number adds up. */
+    private static FieldDef ID(string k, string en, string ar) => new(k, en, ar, FieldType.Number, Kind: FieldKind.Identifier);
+    private static FieldDef DIM(string k, string en, string ar) => new(k, en, ar, FieldType.Number, Kind: FieldKind.Dimension);
+    private static FieldDef NAM(string k, string en, string ar) => new(k, en, ar, FieldType.Money, Kind: FieldKind.NonAdditive);
+    private static FieldDef NAN(string k, string en, string ar) => new(k, en, ar, FieldType.Number, Kind: FieldKind.NonAdditive);
+    private static FieldDef SM(string k, string en, string ar) => new(k, en, ar, FieldType.Money, Kind: FieldKind.Strict);
+    private static FieldDef RM(string k, string en, string ar, string num, string den) => new(k, en, ar, FieldType.Money, Kind: FieldKind.Ratio, Num: num, Den: den);
+    private static FieldDef RP(string k, string en, string ar, string num, string den) => new(k, en, ar, FieldType.Number, Kind: FieldKind.Ratio, Num: num, Den: den, Scale: 100m);
+    /// <summary>Halalas as riyals for a ratio's parts (avg_order = total / orders, both kept on every row).</summary>
+    private static long Share(long whole, long part, long of) => of == 0 ? 0 : (long)Math.Round((decimal)whole * part / of, MidpointRounding.AwayFromZero);
+    public static string Uncategorized(SourceContext c) => L(c, "Uncategorized", "بدون فئة");
+    public static string Unassigned(SourceContext c) => L(c, "Unassigned", "غير محدد");
+    public static string Kind(SourceContext c, string? k) => k switch
+    {
+        "product" => L(c, "Product", "منتج"), "service" => L(c, "Service", "خدمة"), "combo" => L(c, "Package", "باقة"), null or "" => "", _ => k,
+    };
+    public static string MoveKind(SourceContext c, string? k) => k switch
+    {
+        "sale" => L(c, "Sale", "بيع"), "return" => L(c, "Return", "مرتجع"), "void" => L(c, "Cancelled sale", "إلغاء بيع"), "purchase" => L(c, "Received", "استلام"),
+        "adjustment" => L(c, "Adjustment", "تسوية"), "opening" => L(c, "Opening stock", "رصيد افتتاحي"), "count" => L(c, "Stock count", "جرد"),
+        "transfer" => L(c, "Transfer", "تحويل"), "waste" => L(c, "Waste", "هالك"), null or "" => "", _ => k,
+    };
 
     private static string L(SourceContext c, string en, string ar) => c.Lang == "ar" ? ar : en;
     private static string? S(IDictionary<string, object?> r, string k) => r.TryGetValue(k, out var v) ? v as string : null;
@@ -159,10 +181,13 @@ public static class DataSources
 
     public static readonly DataSource Sales = new("sales", "Sales", "المبيعات", "sales.view", true,
     [
-        T("invoice_no", "Invoice", "الفاتورة"), N("order_no", "Order no.", "رقم الطلب"), DT("sold_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"),
-        N("hour", "Hour", "الساعة"), T("weekday", "Day of week", "اليوم"), T("month", "Month", "الشهر"), T("branch", "Branch", "الفرع"), T("cashier", "Cashier", "الكاشير"),
+        T("invoice_no", "Invoice", "الفاتورة"), ID("order_no", "Order no.", "رقم الطلب"), DT("sold_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"),
+        DIM("hour", "Hour", "الساعة"), T("weekday", "Day of week", "اليوم"), T("month", "Month", "الشهر"), T("branch", "Branch", "الفرع"), T("cashier", "Cashier", "الكاشير"),
         T("served_by", "Served by", "قدّم الخدمة"), T("customer", "Customer", "العميل"), OT(), T("status", "Status", "الحالة"), B("voided", "Voided", "ملغى"), N("items", "Items", "عدد الأصناف"),
-        M("subtotal", "Subtotal", "المجموع قبل الضريبة"), M("discount", "Discount", "الخصم"), M("tax", "VAT", "الضريبة"), M("total", "Total", "الإجمالي"),
+        N("orders", "Invoices", "الفواتير"),
+        M("subtotal", "Net (excl. VAT)", "الصافي (بدون الضريبة)"), M("discount", "Discount", "الخصم"), M("tax", "VAT", "الضريبة"), M("total", "Total (incl. VAT)", "الإجمالي (شامل الضريبة)"),
+        RM("avg_order", "Average order (incl. VAT)", "متوسط الطلب (شامل الضريبة)", "total", "orders"),
+        RM("avg_order_net", "Average order (excl. VAT)", "متوسط الطلب (بدون الضريبة)", "subtotal", "orders"),
         M("cash", "Paid in cash", "نقداً"), M("card", "Paid by card", "بالبطاقة"), M("credit", "On credit", "آجل"), T("payment_methods", "Payment methods", "طرق الدفع"),
         T("void_reason", "Void reason", "سبب الإلغاء"), T("voided_by", "Voided by", "ألغاه"), DT("voided_at", "Voided at", "وقت الإلغاء"),
     ], async c =>
@@ -179,6 +204,7 @@ public static class DataSources
             long By(string m) => p.Where(x => S(x, "method") == m).Sum(x => H(x, "amount_h"));
             row["served_by"] = s.ServedBy ?? ""; row["customer"] = s.CustomerId is null ? "" : customers.GetValueOrDefault(s.CustomerId, "");
             row["items"] = s.Items; row["subtotal"] = s.Subtotal; row["discount"] = s.Discount; row["tax"] = s.Tax; row["total"] = s.Total;
+            row["orders"] = 1m; row["avg_order"] = s.Total; row["avg_order_net"] = s.Subtotal;
             row["cash"] = By("cash"); row["card"] = By("card"); row["credit"] = By("credit");
             row["payment_methods"] = string.Join(", ", p.Select(x => Method(c, S(x, "method"))).Distinct());
             row["void_reason"] = s.VoidReason ?? ""; row["voided_by"] = s.VoidedBy ?? ""; row["voided_at"] = s.VoidedUtc is { } v ? Local(v) : null;
@@ -188,19 +214,39 @@ public static class DataSources
 
     public static readonly DataSource SaleLines = new("sale_lines", "Products sold", "الأصناف المباعة", "sales.view", true,
     [
-        T("invoice_no", "Invoice", "الفاتورة"), DT("sold_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"), N("hour", "Hour", "الساعة"),
-        T("month", "Month", "الشهر"), T("branch", "Branch", "الفرع"), T("cashier", "Cashier", "الكاشير"), OT(), T("status", "Status", "الحالة"), B("voided", "Voided", "ملغى"),
-        T("item", "Product or service", "الصنف"), T("category", "Category", "الفئة"), T("sku", "SKU", "رمز الصنف"), T("options", "Options", "الإضافات"),
-        N("quantity", "Quantity", "الكمية"), M("unit_price", "Unit price", "سعر الوحدة"), M("discount", "Discount", "الخصم"), M("total", "Line total", "إجمالي السطر"),
-        M("cost", "Cost", "التكلفة"), M("profit", "Gross profit", "الربح الإجمالي"),
+        T("invoice_no", "Invoice", "الفاتورة"), DT("sold_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"), DIM("hour", "Hour", "الساعة"),
+        T("month", "Month", "الشهر"), T("branch", "Branch", "الفرع"), T("cashier", "Cashier", "الكاشير"), T("served_by", "Served by", "قدّم الخدمة"), OT(), T("status", "Status", "الحالة"), B("voided", "Voided", "ملغى"),
+        T("item", "Product or service", "الصنف"), T("kind", "Kind", "النوع"), T("category", "Category", "الفئة"), T("sku", "SKU", "رمز الصنف"), T("options", "Options", "الإضافات"),
+        N("quantity", "Quantity", "الكمية"), NAM("unit_price", "Unit price", "سعر الوحدة"), M("discount", "Discount", "الخصم"),
+        M("total", "Line total (incl. VAT)", "إجمالي السطر (شامل الضريبة)"), M("net", "Net sales (excl. VAT)", "صافي المبيعات (بدون الضريبة)"), M("vat", "VAT", "الضريبة"),
+        SM("cost", "Cost", "التكلفة"), B("cost_known", "Cost recorded", "التكلفة مسجلة"), SM("profit", "Gross profit (excl. VAT)", "الربح الإجمالي (بدون الضريبة)"),
+        RP("margin_pct", "Gross margin %", "هامش الربح %", "profit", "net"),
     ], async c =>
     {
         var branches = await BranchesAsync(c);
         var sales = (await SalesAsync(c, withDocument: false)).ToDictionary(s => s.SaleId);
-        var lines = await InChunksAsync(c, "sales.sale_line", "sale_id", sales.Keys, "sale_id", "item_id", "name_ar", "name_en", "quantity", "unit_price_h", "unit_cost_h",
-            "discount_h", "line_total_h", "options_text");
-        var items = (await InChunksAsync(c, "core.catalog_item", "item_id", lines.Where(l => l["item_id"] is not null).Select(l => H(l, "item_id")), "item_id", "sku", "category_id"))
+        var lines = await InChunksAsync(c, "sales.sale_line", "sale_id", sales.Keys, "sale_id", "line_no", "item_id", "name_ar", "name_en", "quantity", "unit_price_h", "unit_cost_h",
+            "discount_h", "line_total_h", "options_text", "details_json");
+        var items = (await InChunksAsync(c, "core.catalog_item", "item_id", lines.Where(l => l["item_id"] is not null).Select(l => H(l, "item_id")), "item_id", "sku", "category_id", "kind", "cost_h"))
             .ToDictionary(r => H(r, "item_id"));
+        /* NREP-02: each line's share of its invoice's net (excl. VAT) and VAT, so profit is never taken on VAT; the invoice's
+           own net and VAT are split by line value, and the last line takes the halalas left so lines add up exactly. */
+        var shares = new Dictionary<(long, long), (long Net, long Vat)>();
+        foreach (var g in lines.GroupBy(l => H(l, "sale_id")))
+        {
+            var s = sales[g.Key];
+            var all = g.OrderBy(l => H(l, "line_no")).ToList();
+            var sum = all.Sum(l => H(l, "line_total_h"));
+            long netLeft = s.Subtotal, vatLeft = s.Tax;
+            for (var i = 0; i < all.Count; i++)
+            {
+                var last = i == all.Count - 1;
+                var net = last ? netLeft : Share(s.Subtotal, H(all[i], "line_total_h"), sum);
+                var vat = last ? vatLeft : Share(s.Tax, H(all[i], "line_total_h"), sum);
+                netLeft -= net; vatLeft -= vat;
+                shares[(g.Key, H(all[i], "line_no"))] = (net, vat);
+            }
+        }
         var cats = (await c.Q.Query("core.category").GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>()
             .ToDictionary(r => H(r, "category_id"), r => (c.Lang == "ar" ? S(r, "name_ar") : S(r, "name_en")) ?? S(r, "name_en") ?? "");
         return lines.Select(l =>
@@ -209,12 +255,17 @@ public static class DataSources
             var row = SaleBase(c, s, branches);
             var item = l["item_id"] is null ? null : items.GetValueOrDefault(H(l, "item_id"));
             var qty = Dec(l, "quantity");
-            var cost = (long)Math.Round(H(l, "unit_cost_h") * qty);
+            /* A cost of zero on a line and on the item means it was never recorded: profit is unknown, not 100%. */
+            var unitCost = H(l, "unit_cost_h") > 0 ? H(l, "unit_cost_h") : item is null ? 0 : H(item, "cost_h");
+            long? cost = unitCost > 0 ? (long)Math.Round(unitCost * qty, MidpointRounding.AwayFromZero) : null;
+            var (net, vat) = shares.GetValueOrDefault((H(l, "sale_id"), H(l, "line_no")));
+            row["served_by"] = s.ServedBy ?? "";
             row["item"] = (c.Lang == "ar" ? S(l, "name_ar") : S(l, "name_en")) ?? S(l, "name_en") ?? "";
-            row["category"] = item is not null && item["category_id"] is not null ? cats.GetValueOrDefault(H(item, "category_id"), "") : "";
+            row["kind"] = Kind(c, item is null ? null : S(item, "kind"));
+            row["category"] = item is not null && item["category_id"] is not null ? cats.GetValueOrDefault(H(item, "category_id"), Uncategorized(c)) : Uncategorized(c);
             row["sku"] = item is null ? "" : S(item, "sku") ?? ""; row["options"] = S(l, "options_text") ?? "";
             row["quantity"] = qty; row["unit_price"] = H(l, "unit_price_h"); row["discount"] = H(l, "discount_h"); row["total"] = H(l, "line_total_h");
-            row["cost"] = cost; row["profit"] = H(l, "line_total_h") - cost;
+            row["net"] = net; row["vat"] = vat; row["cost"] = cost; row["cost_known"] = cost is not null; row["profit"] = cost is null ? null : net - cost;
             return row;
         }).ToList();
     });
@@ -223,23 +274,27 @@ public static class DataSources
     [
         T("invoice_no", "Invoice", "الفاتورة"), DT("sold_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"), T("month", "Month", "الشهر"),
         T("branch", "Branch", "الفرع"), T("cashier", "Cashier", "الكاشير"), T("status", "Status", "الحالة"), B("voided", "Voided", "ملغى"), T("method", "Payment method", "طريقة الدفع"),
-        M("amount", "Amount", "المبلغ"), T("reference", "Reference", "المرجع"),
+        N("payments", "Payments", "الدفعات"), ID("payment_no", "Payment no.", "رقم الدفعة"), M("amount", "Amount", "المبلغ"), T("reference", "Reference", "المرجع"),
+        B("split", "Split payment", "دفع مجزأ"),
     ], async c =>
     {
         var branches = await BranchesAsync(c);
         var sales = (await SalesAsync(c, withDocument: false)).ToDictionary(s => s.SaleId);
-        var pays = await InChunksAsync(c, "sales.sale_payment", "sale_id", sales.Keys, "sale_id", "method", "amount_h", "reference");
+        var pays = await InChunksAsync(c, "sales.sale_payment", "sale_id", sales.Keys, "sale_id", "payment_no", "method", "amount_h", "reference");
+        var perSale = pays.GroupBy(p => H(p, "sale_id")).ToDictionary(g => g.Key, g => g.Count());
+        /* NREP-03: one row per payment (tender); an invoice paid 5 card + 20 cash is two payments of one invoice. */
         return pays.Select(p =>
         {
             var row = SaleBase(c, sales[H(p, "sale_id")], branches);
             row["method"] = Method(c, S(p, "method")); row["amount"] = H(p, "amount_h"); row["reference"] = S(p, "reference") ?? "";
+            row["payments"] = 1m; row["payment_no"] = (decimal)H(p, "payment_no"); row["split"] = perSale.GetValueOrDefault(H(p, "sale_id")) > 1;
             return row;
         }).ToList();
     });
 
     public static readonly DataSource Refunds = new("refunds", "Refunds (credit notes)", "المرتجعات (إشعارات دائنة)", "sales.view", true,
     [
-        T("note_no", "Credit note", "الإشعار الدائن"), T("invoice_no", "Invoice", "الفاتورة"), DT("issued_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"),
+        N("note_count", "Credit notes", "الإشعارات"), T("note_no", "Credit note", "الإشعار الدائن"), T("invoice_no", "Invoice", "الفاتورة"), DT("issued_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"),
         T("month", "Month", "الشهر"), T("branch", "Branch", "الفرع"), T("method", "Refunded as", "طريقة الاسترداد"), M("subtotal", "Subtotal", "المجموع قبل الضريبة"),
         M("tax", "VAT", "الضريبة"), M("total", "Total refunded", "إجمالي المسترد"), T("reason", "Reason", "السبب"), T("issued_by", "Issued by", "أصدره"),
     ], async c =>
@@ -253,10 +308,11 @@ public static class DataSources
             var local = Local(U(n, "issued_at_utc")!.Value);
             return new Dictionary<string, object?>
             {
-                ["note_no"] = H(n, "note_no").ToString(CultureInfo.InvariantCulture),
+                ["note_no"] = H(n, "note_no").ToString(CultureInfo.InvariantCulture), ["note_count"] = 1m,
                 ["invoice_no"] = invoices.TryGetValue(H(n, "sale_id"), out var inv) ? inv.ToString(CultureInfo.InvariantCulture) : "",
                 ["issued_at"] = local, ["date"] = DateOnly.FromDateTime(local), ["month"] = local.ToString("yyyy-MM", CultureInfo.InvariantCulture),
-                ["branch"] = branches.GetValueOrDefault(H(n, "branch_id"), ""), ["method"] = Method(c, S(n, "refund_method")),
+                ["branch"] = branches.GetValueOrDefault(H(n, "branch_id"), ""),
+                ["method"] = n["cash_refund_h"] is not null && H(n, "cash_refund_h") > 0 && H(n, "cash_refund_h") < H(n, "total_h") ? L(c, "Split", "مجزأ") : Method(c, S(n, "refund_method")),
                 ["subtotal"] = H(n, "subtotal_h"), ["tax"] = H(n, "tax_h"), ["total"] = H(n, "total_h"), ["reason"] = S(n, "reason") ?? "", ["issued_by"] = S(n, "issued_by") ?? "",
             };
         }).ToList();
@@ -265,33 +321,55 @@ public static class DataSources
     public static readonly DataSource Products = new("products", "Products and services", "الأصناف والخدمات", "products.view", true,
     [
         T("item", "Product or service", "الصنف"), T("sku", "SKU", "رمز الصنف"), T("barcode", "Barcode", "الباركود"), T("category", "Category", "الفئة"),
-        T("kind", "Kind", "النوع"), T("status", "Status", "الحالة"), B("active", "Active", "نشط"), M("price", "Price", "السعر"), M("cost", "Cost", "التكلفة"), M("margin", "Margin", "الهامش"),
-        N("margin_pct", "Margin %", "نسبة الهامش"), B("tracked", "Stock tracked", "يتتبع المخزون"), N("stock", "In stock", "المخزون"), N("min_stock", "Minimum stock", "الحد الأدنى"),
-        B("low_stock", "Low stock", "مخزون منخفض"), M("stock_value", "Stock value (cost)", "قيمة المخزون"), T("unit", "Unit", "الوحدة"),
-        N("qty_sold", "Sold in period", "المباع في الفترة"), M("revenue", "Revenue in period", "الإيراد في الفترة"),
+        T("kind", "Kind", "النوع"), T("status", "Status", "الحالة"), B("active", "Active", "نشط"), NAM("price", "Price", "السعر"), NAM("cost", "Cost", "التكلفة"),
+        NAM("margin", "Margin per unit", "هامش الوحدة"), NAN("margin_pct", "Margin %", "نسبة الهامش"), B("cost_known", "Cost recorded", "التكلفة مسجلة"),
+        B("tracked", "Stock tracked", "يتتبع المخزون"), N("stock", "In stock", "المخزون"), NAN("min_stock", "Minimum stock", "الحد الأدنى"),
+        B("low_stock", "Low stock", "مخزون منخفض"), T("stock_status", "Stock status", "حالة المخزون"), M("stock_value", "Stock value (cost)", "قيمة المخزون"), T("unit", "Unit", "الوحدة"),
+        N("qty_sold", "Sold in period", "المباع في الفترة"), M("revenue", "Revenue in period (incl. VAT)", "الإيراد في الفترة (شامل الضريبة)"),
+        DT("last_sold", "Last sold", "آخر بيع"), NAN("days_since_sale", "Days since last sale", "أيام منذ آخر بيع"), B("duplicate_sku", "SKU used twice", "رمز مكرر"),
+        N("items", "Items", "الأصناف"),
     ], async c =>
     {
         var items = (await c.Q.Query("core.catalog_item").Limit(SourceLimit).GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>().ToList();
         var cats = (await c.Q.Query("core.category").GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>()
             .ToDictionary(r => H(r, "category_id"), r => (c.Lang == "ar" ? S(r, "name_ar") : S(r, "name_en")) ?? S(r, "name_en") ?? "");
-        var sales = (await SalesAsync(c, withDocument: false)).Where(s => s.Status != "voided").Select(s => s.SaleId).ToList();
-        var sold = (await InChunksAsync(c, "sales.sale_line", "sale_id", sales, "item_id", "quantity", "line_total_h"))
+        var saleList = (await SalesAsync(c, withDocument: false)).Where(s => s.Status != "voided").ToList();
+        var soldAt = saleList.ToDictionary(s => s.SaleId, s => s.SoldUtc);
+        var sold = (await InChunksAsync(c, "sales.sale_line", "sale_id", saleList.Select(s => s.SaleId), "sale_id", "item_id", "quantity", "line_total_h"))
             .Where(l => l["item_id"] is not null).GroupBy(l => H(l, "item_id"))
             .ToDictionary(g => g.Key, g => (Qty: g.Sum(l => Dec(l, "quantity")), Rev: g.Sum(l => H(l, "line_total_h"))));
+        /* NREP-07: when each item last sold (ever, not only in the period), for slow sellers and days of no sales. */
+        var lastSold = new Dictionary<long, DateTime>();
+        try
+        {
+            foreach (var r in (await c.Q.Query("sales.sale_line as l").Join("sales.sale as s", "s.sale_id", "l.sale_id").Where("s.status", "<>", "voided").WhereNotNull("l.item_id")
+                .GroupBy("l.item_id").Select("l.item_id").SelectRaw("MAX(s.sold_at_utc) AS last_at").GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>())
+                if (r["last_at"] is DateTime d) lastSold[H(r, "item_id")] = d;
+        }
+        catch (DbException) { }
+        var skuCount = items.Select(i => (S(i, "sku") ?? "").Trim()).Where(x => x.Length > 0).GroupBy(x => x, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+        var today = Local(DateTime.UtcNow).Date;
         return items.Select(i =>
         {
             var price = H(i, "price_h"); var cost = H(i, "cost_h"); var stock = Dec(i, "stock_quantity"); var min = Dec(i, "min_stock_level");
             var tracked = i["track_inventory"] is true;
             var s = sold.GetValueOrDefault(H(i, "item_id"));
+            var last = lastSold.TryGetValue(H(i, "item_id"), out var lu) ? Local(lu) : (DateTime?)null;
+            var sku = (S(i, "sku") ?? "").Trim();
             return new Dictionary<string, object?>
             {
-                ["item"] = (c.Lang == "ar" ? S(i, "name_ar") : S(i, "name_en")) ?? S(i, "name_en") ?? "", ["sku"] = S(i, "sku") ?? "", ["barcode"] = S(i, "barcode") ?? "",
-                ["category"] = i["category_id"] is null ? "" : cats.GetValueOrDefault(H(i, "category_id"), ""), ["kind"] = S(i, "kind") ?? "",
-                ["status"] = Status(c, S(i, "status")), ["active"] = S(i, "status") is null or "active", ["price"] = price, ["cost"] = cost, ["margin"] = price - cost,
-                ["margin_pct"] = price > 0 ? Math.Round((price - cost) * 100m / price, 1) : 0m, ["tracked"] = tracked,
+                ["item"] = (c.Lang == "ar" ? S(i, "name_ar") : S(i, "name_en")) ?? S(i, "name_en") ?? "", ["sku"] = sku, ["barcode"] = S(i, "barcode") ?? "",
+                ["category"] = i["category_id"] is null ? Uncategorized(c) : cats.GetValueOrDefault(H(i, "category_id"), Uncategorized(c)), ["kind"] = Kind(c, S(i, "kind")),
+                ["status"] = Status(c, S(i, "status")), ["active"] = S(i, "status") is null or "active",
+                /* NREP-02/07: a price or cost is per unit and never totalled; a margin without a recorded cost is unknown. */
+                ["price"] = price, ["cost"] = cost > 0 ? cost : null, ["cost_known"] = cost > 0, ["margin"] = cost > 0 ? price - cost : null,
+                ["margin_pct"] = price > 0 && cost > 0 ? Math.Round((price - cost) * 100m / price, 1, MidpointRounding.AwayFromZero) : null, ["tracked"] = tracked,
                 ["stock"] = tracked ? stock : null, ["min_stock"] = tracked ? min : null, ["low_stock"] = tracked && stock <= min,
-                ["stock_value"] = tracked ? (long)Math.Round(stock * cost) : null, ["unit"] = S(i, "unit") ?? "",
-                ["qty_sold"] = s.Qty, ["revenue"] = s.Rev,
+                ["stock_status"] = !tracked ? "" : stock <= 0 ? L(c, "Out of stock", "نفد") : stock <= min ? L(c, "Low", "منخفض") : L(c, "OK", "متوفر"),
+                ["stock_value"] = tracked ? (long)Math.Round(stock * cost, MidpointRounding.AwayFromZero) : null, ["unit"] = S(i, "unit") ?? "",
+                ["qty_sold"] = s.Qty, ["revenue"] = s.Rev, ["last_sold"] = last,
+                ["days_since_sale"] = last is { } ls ? (decimal)(today - ls.Date).TotalDays : null,
+                ["duplicate_sku"] = sku.Length > 0 && skuCount.GetValueOrDefault(sku) > 1, ["items"] = 1m,
             };
         }).ToList();
     });
@@ -300,7 +378,7 @@ public static class DataSources
     [
         T("customer", "Customer", "العميل"), T("phone", "Mobile", "الجوال"), T("email", "Email", "البريد الإلكتروني"), T("vat_number", "VAT number", "الرقم الضريبي"),
         T("status", "Status", "الحالة"), M("credit_limit", "Credit limit", "حد الائتمان"), N("orders", "Orders in period", "الطلبات في الفترة"),
-        M("spent", "Spent in period", "المشتريات في الفترة"), M("avg_ticket", "Average order", "متوسط الطلب"), DT("last_visit", "Last visit", "آخر زيارة"),
+        M("spent", "Spent in period", "المشتريات في الفترة"), RM("avg_ticket", "Average order", "متوسط الطلب", "spent", "orders"), DT("last_visit", "Last visit", "آخر زيارة"),
         D("since", "Customer since", "عميل منذ"),
     ], async c =>
     {
@@ -315,7 +393,7 @@ public static class DataSources
             {
                 ["customer"] = CustomerName(c, o), ["phone"] = J(o, "phone") ?? "", ["email"] = J(o, "email") ?? "", ["vat_number"] = J(o, "vatNumber") ?? "",
                 ["status"] = Status(c, J(o, "status") ?? "active"), ["credit_limit"] = JH(o, "creditLimitH"), ["orders"] = (decimal)s.Count, ["spent"] = s.Total,
-                ["avg_ticket"] = s.Count > 0 ? s.Total / s.Count : 0L, ["last_visit"] = s.Count > 0 ? Local(s.Last) : null, ["since"] = since,
+                ["avg_ticket"] = s.Count > 0 ? Share(s.Total, 1, s.Count) : null, ["last_visit"] = s.Count > 0 ? Local(s.Last) : null, ["since"] = since,
             };
         }).ToList();
     });
@@ -324,7 +402,7 @@ public static class DataSources
     [
         T("employee", "Employee", "الموظف"), T("employee_no", "Employee no.", "الرقم الوظيفي"), T("username", "Username", "اسم المستخدم"), T("role", "Role", "الدور"),
         T("status", "Status", "الحالة"), DT("last_login", "Last sign-in", "آخر دخول"), N("orders", "Orders taken", "الطلبات المسجلة"),
-        M("sales", "Sales taken", "المبيعات المسجلة"), M("avg_ticket", "Average order", "متوسط الطلب"), M("discounts", "Discounts given", "الخصومات الممنوحة"),
+        M("sales", "Sales taken", "المبيعات المسجلة"), RM("avg_ticket", "Average order", "متوسط الطلب", "sales", "orders"), M("discounts", "Discounts given", "الخصومات الممنوحة"),
         N("voids", "Voided orders", "الطلبات الملغاة"), N("served", "Orders served", "الطلبات المقدَّمة"), M("served_sales", "Sales served", "مبيعات الخدمة"),
     ], async c =>
     {
@@ -333,7 +411,9 @@ public static class DataSources
         var roles = (await c.Q.Query("core.role").GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>()
             .ToDictionary(r => S(r, "role_id") ?? "", r => (c.Lang == "ar" ? S(r, "name_ar") : S(r, "name_en")) ?? S(r, "name_en") ?? S(r, "role_id") ?? "");
         var sales = await SalesAsync(c, withDocument: true);
-        return users.Select(u =>
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var u in users) foreach (var n in new[] { S(u, "name_en"), S(u, "name_ar"), S(u, "username") }) if (!string.IsNullOrWhiteSpace(n)) known.Add(n!);
+        var rows = users.Select(u =>
         {
             var id = H(u, "user_id");
             var names = new[] { S(u, "name_en"), S(u, "name_ar"), S(u, "username") }.Where(n => !string.IsNullOrWhiteSpace(n)).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -346,16 +426,28 @@ public static class DataSources
                 ["employee_no"] = u["employee_no"] is null ? "" : H(u, "employee_no").ToString(CultureInfo.InvariantCulture), ["username"] = S(u, "username") ?? "",
                 ["role"] = roles.GetValueOrDefault(S(u, "role_id") ?? "", S(u, "role_id") ?? ""), ["status"] = Status(c, S(u, "status")),
                 ["last_login"] = U(u, "last_login_at_utc") is { } l ? Local(l) : null, ["orders"] = (decimal)ok.Count, ["sales"] = ok.Sum(s => s.Total),
-                ["avg_ticket"] = ok.Count > 0 ? ok.Sum(s => s.Total) / ok.Count : 0L, ["discounts"] = ok.Sum(s => s.Discount),
+                ["avg_ticket"] = ok.Count > 0 ? Share(ok.Sum(s => s.Total), 1, ok.Count) : null, ["discounts"] = ok.Sum(s => s.Discount),
                 ["voids"] = (decimal)taken.Count(s => s.Status == "voided"), ["served"] = (decimal)served.Count, ["served_sales"] = served.Sum(s => s.Total),
             };
         }).ToList();
+        /* NREP-04: orders nobody was recorded as serving (or served by a name that is no longer a user) are shown as their
+           own line, so service performance adds up to all sales (8 + 9 = 17 orders, 170 + 225 = 395.00) instead of
+           silently dropping them. Cashier (who took the payment) and provider (who did the work) stay separate. */
+        var unassigned = sales.Where(s => s.Status != "voided" && (string.IsNullOrWhiteSpace(s.ServedBy) || !known.Contains(s.ServedBy!))).ToList();
+        if (unassigned.Count > 0)
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["employee"] = Unassigned(c), ["employee_no"] = "", ["username"] = "", ["role"] = "", ["status"] = "", ["last_login"] = null,
+                ["orders"] = 0m, ["sales"] = 0L, ["avg_ticket"] = null, ["discounts"] = 0L, ["voids"] = 0m,
+                ["served"] = (decimal)unassigned.Count, ["served_sales"] = unassigned.Sum(s => s.Total),
+            });
+        return rows;
     });
 
     public static readonly DataSource Branches = new("branches", "Branch performance", "أداء الفروع", "branches.view", true,
     [
         T("branch", "Branch", "الفرع"), T("code", "Code", "الرمز"), B("active", "Active", "نشط"), N("orders", "Orders", "الطلبات"), M("sales", "Sales", "المبيعات"),
-        M("avg_ticket", "Average order", "متوسط الطلب"), M("discounts", "Discounts", "الخصومات"), M("tax", "VAT", "الضريبة"), N("voids", "Voided orders", "الطلبات الملغاة"),
+        RM("avg_ticket", "Average order", "متوسط الطلب", "sales", "orders"), M("discounts", "Discounts", "الخصومات"), M("tax", "VAT", "الضريبة"), N("voids", "Voided orders", "الطلبات الملغاة"),
         M("refunds", "Refunds", "المرتجعات"), M("net", "Net after refunds", "الصافي بعد المرتجعات"),
     ], async c =>
     {
@@ -373,7 +465,7 @@ public static class DataSources
             return new Dictionary<string, object?>
             {
                 ["branch"] = (c.Lang == "ar" ? S(b, "name_ar") : S(b, "name_en")) ?? S(b, "name_en") ?? "", ["code"] = S(b, "code") ?? "", ["active"] = b["is_active"] is true,
-                ["orders"] = (decimal)ok.Count, ["sales"] = total, ["avg_ticket"] = ok.Count > 0 ? total / ok.Count : 0L, ["discounts"] = ok.Sum(s => s.Discount),
+                ["orders"] = (decimal)ok.Count, ["sales"] = total, ["avg_ticket"] = ok.Count > 0 ? Share(total, 1, ok.Count) : null, ["discounts"] = ok.Sum(s => s.Discount),
                 ["tax"] = ok.Sum(s => s.Tax), ["voids"] = (decimal)mine.Count(s => s.Status == "voided"), ["refunds"] = refunded, ["net"] = total - refunded,
             };
         }).ToList();
@@ -381,16 +473,25 @@ public static class DataSources
 
     public static readonly DataSource Sessions = new("sessions", "Cashier closing", "إغلاق الكاشير", "shifts.view", true,
     [
-        T("session_no", "Day no.", "رقم اليوم"), D("business_date", "Business date", "تاريخ العمل"), T("branch", "Branch", "الفرع"), T("register", "Register", "نقطة البيع"),
+        T("session_no", "Day no.", "رقم اليوم"), N("days", "Days", "الأيام"), M("cash_sales", "Cash sales", "المبيعات النقدية"), M("cash_refunds", "Cash refunds", "المسترد نقداً"),
+        M("cash_in_out", "Cash added less paid out", "النقد المضاف ناقص المصروف"), D("business_date", "Business date", "تاريخ العمل"), T("branch", "Branch", "الفرع"), T("register", "Register", "نقطة البيع"),
         T("status", "Status", "الحالة"), DT("opened_at", "Opened", "الفتح"), T("opened_by", "Opened by", "فتحه"), DT("closed_at", "Closed", "الإغلاق"),
         T("closed_by", "Closed by", "أغلقه"), N("orders", "Orders", "الطلبات"), M("sales", "Sales", "المبيعات"), M("opening", "Opening cash", "النقد الافتتاحي"),
-        M("expected", "Expected cash", "النقد المتوقع"), M("counted", "Counted cash", "النقد المعدود"), M("difference", "Difference", "الفرق"),
+        M("expected", "Expected cash", "النقد المتوقع"), SM("counted", "Counted cash", "النقد المعدود"), SM("difference", "Difference", "الفرق"),
         B("has_difference", "Cash difference", "فرق نقدي"), T("difference_reason", "Reason for difference", "سبب الفرق"), N("reopened", "Times reopened", "مرات إعادة الفتح"),
     ], async c =>
     {
         var branches = await BranchesAsync(c);
-        var sessions = (await c.Scope(c.Q.Query("sales.restaurant_session").Where("opened_at_utc", ">=", c.FromUtc).Where("opened_at_utc", "<", c.ToUtc))
+        /* NREP-05: a day still open is shown whenever it is open (it may have started before the period). */
+        var sessions = (await c.Scope(c.Q.Query("sales.restaurant_session")
+                .Where(w => w.Where(p => p.Where("opened_at_utc", ">=", c.FromUtc).Where("opened_at_utc", "<", c.ToUtc)).OrWhere("status", "open")))
             .OrderBy("opened_at_utc").Limit(SourceLimit).GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>().ToList();
+        /* What the drawer should hold: opening + cash sales − cash refunds + cash added − paid out, worked out the same
+           way as Business day (open days now, closed days at their close). Card is never cash. */
+        var cash = new Dictionary<long, JsonObject>();
+        foreach (var sx in sessions)
+            try { cash[H(sx, "session_id")] = await PosApi.Features.Sales.RestaurantSessionEndpoints.CashBreakdown(c.Q, sx, null, c.Ct); }
+            catch (DbException) { }
         var ids = sessions.Select(s => H(s, "session_id")).ToList();
         var perSession = new Dictionary<long, (int Count, long Total)>();
         foreach (var chunk in ids.Chunk(2000))
@@ -403,17 +504,25 @@ public static class DataSources
         return sessions.Select(s =>
         {
             var per = perSession.GetValueOrDefault(H(s, "session_id"));
-            var diff = s["discrepancy_h"] is null ? (long?)null : H(s, "discrepancy_h");
+            var open = S(s, "status") == "open";
+            var diff = open || s["discrepancy_h"] is null ? (long?)null : H(s, "discrepancy_h");
+            var cb = cash.GetValueOrDefault(H(s, "session_id"));
+            long CB(string k) => cb?[k] is JsonValue v && v.TryGetValue<long>(out var x) ? x : 0;
             return new Dictionary<string, object?>
             {
-                ["session_no"] = H(s, "session_no").ToString(CultureInfo.InvariantCulture),
+                ["session_no"] = H(s, "session_no").ToString(CultureInfo.InvariantCulture), ["days"] = 1m,
+                ["cash_sales"] = cb is null ? null : CB("salesH"), ["cash_refunds"] = cb is null ? null : CB("refundsH"),
+                ["cash_in_out"] = cb is null ? null : CB("additionsH") - CB("expensesH") - CB("withdrawalsH") - CB("transfersH"),
                 ["business_date"] = s["business_date"] switch { DateTime d => DateOnly.FromDateTime(d), DateOnly d => d, _ => null },
-                ["branch"] = branches.GetValueOrDefault(H(s, "branch_id"), ""), ["register"] = S(s, "register_id") ?? "", ["status"] = Status(c, S(s, "status")),
+                ["branch"] = branches.GetValueOrDefault(H(s, "branch_id"), ""), ["register"] = S(s, "register_id") ?? "",
+                ["status"] = open ? L(c, "Open (not counted yet)", "مفتوح (لم يُعد بعد)") : Status(c, S(s, "status")),
                 ["opened_at"] = U(s, "opened_at_utc") is { } o ? Local(o) : null, ["opened_by"] = S(s, "opened_by") ?? "",
                 ["closed_at"] = U(s, "closed_at_utc") is { } cl ? Local(cl) : null, ["closed_by"] = S(s, "closed_by") ?? "",
                 ["orders"] = (decimal)per.Count, ["sales"] = per.Total, ["opening"] = H(s, "opening_balance_h"),
-                ["expected"] = s["expected_cash_h"] is null ? null : H(s, "expected_cash_h"), ["counted"] = s["actual_closing_h"] is null ? null : H(s, "actual_closing_h"),
-                ["difference"] = diff, ["has_difference"] = diff is not null and not 0, ["difference_reason"] = S(s, "discrepancy_reason") ?? "",
+                ["expected"] = open ? (cb is null ? null : CB("expectedH")) : s["expected_cash_h"] is null ? (cb is null ? null : CB("expectedH")) : H(s, "expected_cash_h"),
+                ["counted"] = open || s["actual_closing_h"] is null ? null : H(s, "actual_closing_h"),
+                ["difference"] = diff, ["has_difference"] = diff is not null and not 0,
+                ["difference_reason"] = open ? L(c, "Counted at close", "يُحسب عند الإغلاق") : S(s, "discrepancy_reason") ?? "",
                 ["reopened"] = (decimal)H(s, "reopen_count"),
             };
         }).ToList();
@@ -422,14 +531,17 @@ public static class DataSources
     public static readonly DataSource Stock = new("stock_movements", "Stock movements", "حركات المخزون", "inventory.view", true,
     [
         DT("occurred_at", "Date and time", "التاريخ والوقت"), D("date", "Date", "التاريخ"), T("month", "Month", "الشهر"), T("item", "Product", "الصنف"),
-        T("kind", "Movement", "الحركة"), N("quantity", "Quantity", "الكمية"), N("balance_after", "Balance after", "الرصيد بعد"), M("unit_cost", "Unit cost", "تكلفة الوحدة"),
-        M("value", "Value", "القيمة"), T("reference", "Reference", "المرجع"), T("note", "Note", "ملاحظة"), T("actor", "By", "بواسطة"),
+        T("kind", "Movement", "الحركة"), T("sku", "SKU", "رمز الصنف"), ID("movement_no", "Movement no.", "رقم الحركة"),
+        N("quantity", "Quantity (+ in / − out)", "الكمية (+ وارد / − صادر)"), N("qty_in", "In", "وارد"), N("qty_out", "Out", "صادر"),
+        NAN("balance_after", "Balance after", "الرصيد بعد"), NAM("unit_cost", "Unit cost", "تكلفة الوحدة"),
+        M("value", "Value at cost (+/−)", "القيمة بالتكلفة (+/−)"), T("reference", "Reference", "المرجع"), T("note", "Reason / note", "السبب / ملاحظة"), T("actor", "By", "بواسطة"),
     ], async c =>
     {
         var moves = (await c.Q.Query("core.stock_movement").Where("occurred_at_utc", ">=", c.FromUtc).Where("occurred_at_utc", "<", c.ToUtc)
             .OrderBy("occurred_at_utc").Limit(SourceLimit).GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>().ToList();
-        var items = (await InChunksAsync(c, "core.catalog_item", "item_id", moves.Select(m => H(m, "item_id")), "item_id", "name_en", "name_ar"))
-            .ToDictionary(r => H(r, "item_id"), r => (c.Lang == "ar" ? S(r, "name_ar") : S(r, "name_en")) ?? S(r, "name_en") ?? "");
+        var itemRows = (await InChunksAsync(c, "core.catalog_item", "item_id", moves.Select(m => H(m, "item_id")), "item_id", "name_en", "name_ar", "sku", "cost_h"))
+            .ToDictionary(r => H(r, "item_id"));
+        var items = itemRows.ToDictionary(kv => kv.Key, kv => (c.Lang == "ar" ? S(kv.Value, "name_ar") : S(kv.Value, "name_en")) ?? S(kv.Value, "name_en") ?? "");
         return moves.Select(m =>
         {
             var local = Local(U(m, "occurred_at_utc")!.Value);
@@ -437,8 +549,13 @@ public static class DataSources
             return new Dictionary<string, object?>
             {
                 ["occurred_at"] = local, ["date"] = DateOnly.FromDateTime(local), ["month"] = local.ToString("yyyy-MM", CultureInfo.InvariantCulture),
-                ["item"] = items.GetValueOrDefault(H(m, "item_id"), ""), ["kind"] = S(m, "kind") ?? "", ["quantity"] = qty, ["balance_after"] = Dec(m, "balance_after"),
-                ["unit_cost"] = m["unit_cost_h"] is null ? null : H(m, "unit_cost_h"), ["value"] = m["unit_cost_h"] is null ? null : (long)Math.Round(qty * H(m, "unit_cost_h")),
+                ["item"] = items.GetValueOrDefault(H(m, "item_id"), ""), ["kind"] = MoveKind(c, S(m, "kind")), ["quantity"] = qty, ["balance_after"] = Dec(m, "balance_after"),
+                ["sku"] = itemRows.TryGetValue(H(m, "item_id"), out var ir) ? S(ir, "sku") ?? "" : "", ["movement_no"] = (decimal)H(m, "movement_id"),
+                ["qty_in"] = qty > 0 ? qty : 0m, ["qty_out"] = qty < 0 ? -qty : 0m,
+                /* NREP-06: a movement without its own cost (a sale, an adjustment) is valued at the item's cost, signed. */
+                ["unit_cost"] = m["unit_cost_h"] is not null ? H(m, "unit_cost_h") : ir is not null && H(ir, "cost_h") > 0 ? H(ir, "cost_h") : null,
+                ["value"] = (m["unit_cost_h"] is not null ? H(m, "unit_cost_h") : ir is not null && H(ir, "cost_h") > 0 ? H(ir, "cost_h") : (long?)null) is { } uc
+                    ? (long)Math.Round(qty * uc, MidpointRounding.AwayFromZero) : null,
                 ["reference"] = S(m, "reference") ?? "", ["note"] = S(m, "note") ?? "", ["actor"] = S(m, "actor") ?? "",
             };
         }).ToList();

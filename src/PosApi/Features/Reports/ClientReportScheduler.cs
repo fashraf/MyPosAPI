@@ -97,7 +97,7 @@ public static class ScheduledDelivery
         var started = DateTime.UtcNow;
         var pj = row["params_json"] is string s ? JsonSerializer.Deserialize<Dictionary<string, string>>(s) ?? [] : [];
         var lang = pj.Remove("lang", out var l) && l == "ar" ? "ar" : "en";
-        var format = row["format"] as string == "xlsx" ? "xlsx" : "pdf";
+        var format = row["format"] as string is "xlsx" or "csv" ? (string)row["format"]! : "pdf";
         var p = new ReportParams(null, null, row["branch_id"] is null ? null : Convert.ToInt64(row["branch_id"], CultureInfo.InvariantCulture), row["period"] as string);
         actor ??= await OwnerAsync(db, row, ct);
         var system = new ReportActor(actor?.Username ?? (row["owner_user"] as string ?? "scheduler"), actor?.UserId, new HashSet<string>(), new HashSet<string>(), null, "scheduler");
@@ -107,10 +107,11 @@ public static class ScheduledDelivery
             if (actor is null) throw new ReportProblem("owner_inactive", "The schedule's owner is no longer an active user.", "مالك الجدولة لم يعد مستخدماً نشطاً.");
             report = await svc.ResolveAsync((string)row["report_kind"]!, (string)row["report_key"]!, ct);
             if (!report.Enabled) throw new ReportProblem("disabled", "The report is disabled.", "التقرير معطل.");
-            var spec = ReportService.WithQuick(report.Spec, pj);
-            var o = await svc.RunAsync(report, spec, p, actor, lang, row["last_run_utc"] as DateTime?, ct, (string)row["time_zone"]!);
+            var o = await svc.RunAsync(report, report.Spec, p, actor, lang, row["last_run_utc"] as DateTime?, ct, (string)row["time_zone"]!, quick: pj);
+            var runId = await svc.RecordRunAsync(report, o, trigger == "manual" ? "manual" : "scheduled", actor, id, "success", null, format, null, p, started, o.DurationMs, ct);
+            o = o with { Header = o.Header with { RunId = runId } };
             var (bytes, file, type) = ReportService.File(o, format);
-            var runId = await svc.RecordRunAsync(report, o, trigger == "manual" ? "manual" : "scheduled", actor, id, "success", null, format, (bytes, file), p, started, o.DurationMs, ct);
+            await svc.AttachFileAsync(runId, format, bytes, file, ct);
             svc.Audit(actor, trigger == "manual" ? "reports.schedule_run_now" : "reports.scheduled_run", "report_schedule", id.ToString(CultureInfo.InvariantCulture),
                 $"{name} · {o.PeriodLabel} · {o.Result.RowCount} rows · run {runId}", branchId: p.BranchId?.ToString(CultureInfo.InvariantCulture));
 

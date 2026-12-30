@@ -158,7 +158,9 @@ def main():
         import io, openpyxl
         wb = openpyxl.load_workbook(io.BytesIO(xl))
         ws = wb.active
-        check("Excel has title rows, headings, filter and frozen header", ws["A2"].value and ws.auto_filter.ref and ws.freeze_panes == "A7" and ws.sheet_view.rightToLeft, (ws["A2"].value, ws.auto_filter.ref, ws.freeze_panes))
+        # NREP-09: with subtotals the sortable filter lives on the raw data sheet, never over the totals.
+        data_ws = wb.worksheets[-1]
+        check("Excel has title rows, headings, filter and frozen header", ws["A2"].value and (ws.auto_filter.ref or data_ws.auto_filter.ref) and ws.freeze_panes == "A7" and ws.sheet_view.rightToLeft and len(wb.worksheets) == 2, (ws["A2"].value, ws.auto_filter.ref, data_ws.auto_filter.ref, ws.freeze_panes))
     except ImportError:
         print("SKIP openpyxl not installed")
 

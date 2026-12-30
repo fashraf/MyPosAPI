@@ -129,7 +129,8 @@ public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider s
         return spec with { Filter = new ReportCondition(Logic: "and", Items: extra) };
     }
 
-    public async Task<ReportOutput> RunAsync(ResolvedReport report, ReportSpec spec, ReportParams p, ReportActor actor, string lang, DateTime? lastRunUtc, CancellationToken ct, string tz = "Asia/Riyadh")
+    public async Task<ReportOutput> RunAsync(ResolvedReport report, ReportSpec spec, ReportParams p, ReportActor actor, string lang, DateTime? lastRunUtc, CancellationToken ct,
+        string tz = "Asia/Riyadh", IReadOnlyDictionary<string, string>? quick = null)
     {
         Require(actor, "reports.view");
         var source = DataSources.Find(spec.Source) ?? throw new ReportProblem("bad_source", "Unknown data source.", "مصدر بيانات غير معروف.");
@@ -145,6 +146,25 @@ public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider s
         await using var conn = await db.OpenAsync(ct);
         var ctx = new SourceContext { Db = db, Conn = conn, FromUtc = from, ToUtc = to, Branches = branches, Lang = lang, Ct = ct };
         var rows = await source.LoadAsync(ctx);
+        /* NREP-08: quick filters are checked, not run blind: the field must exist, and the value must be one this data
+           has (a branch that does not exist used to give an empty report that looked like "no sales"). */
+        var active = (quick ?? new Dictionary<string, string>()).Where(kv => !string.IsNullOrWhiteSpace(kv.Value)).ToDictionary(kv => kv.Key, kv => kv.Value.Trim());
+        var filterLabels = new List<string>();
+        if (active.Count > 0)
+        {
+            var branchNames = (await db.Query(conn).Query("core.branch").Select("name_en", "name_ar").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>()
+                .SelectMany(r => new[] { r["name_en"] as string, r["name_ar"] as string }).Where(n => !string.IsNullOrWhiteSpace(n)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var (field, value) in active)
+            {
+                var f = source.Field(field) ?? throw new ReportProblem("bad_filter", $"'{field}' is not a filter of this report.", $"'{field}' ليس فلتراً لهذا التقرير.");
+                var known = rows.Select(r => ReportEngine.Display(r.GetValueOrDefault(field))).Where(x => x.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (!known.Contains(value) && !(field == "branch" && branchNames.Contains(value)))
+                    throw new ReportProblem("unknown_filter_value", $"No {f.En.ToLowerInvariant()} called '{value}' in this period. Choose one from the list.",
+                        $"لا يوجد {f.Ar} باسم '{value}' في هذه الفترة. اختر من القائمة.");
+                filterLabels.Add($"{(lang == "ar" ? f.Ar : f.En)}: {value}");
+            }
+            spec = WithQuick(spec, active);
+        }
         /* Business types without order types: no order-type column, even in an older saved report. */
         if (!orderTypes) spec = WithoutOrderTypes(spec, source);
         var result = ReportEngine.Run(spec, source, rows, orderTypes, f => lang == "ar" ? f.Ar : f.En);
@@ -154,9 +174,19 @@ public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider s
             branchName = (await db.Query(conn).Query("core.branch").Where("branch_id", bid).Select(lang == "ar" ? "name_ar" : "name_en").GetAsync<string?>(cancellationToken: ct)).FirstOrDefault();
         var (business, logo) = await BusinessAsync(conn, lang, ct);
         var title = report.Generic is { } g ? (lang == "ar" ? g.Ar : g.En) : report.Name;
-        var header = new ReportHeader(business, logo, branchName ?? (lang == "ar" ? "كل الفروع" : "All branches"), title, label,
-            TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, Riyadh), actor.Username, lang);
+        /* NREP-08: the scope shown is the scope used: a branch chosen as a filter is the branch, every filter is listed. */
+        var scopeBranch = branchName ?? (active.TryGetValue("branch", out var qb) ? qb : null) ?? (lang == "ar" ? "كل الفروع" : "All branches");
+        var zone = Tz.Find(tz);
+        var header = new ReportHeader(business, logo, scopeBranch, title, label,
+            TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone), actor.Username, lang,
+            filterLabels.Count > 0 ? string.Join(" · ", filterLabels) : null, null, ZoneLabel(tz, zone));
         return new ReportOutput(result, report, from, to, label, p.BranchId, branchName, (int)watch.ElapsedMilliseconds, header);
+    }
+
+    public static string ZoneLabel(string id, TimeZoneInfo zone)
+    {
+        var off = zone.GetUtcOffset(DateTime.UtcNow);
+        return $"{id} (UTC{(off < TimeSpan.Zero ? "-" : "+")}{off:hh\\:mm})";
     }
 
     /// <summary>A report saved while the business used order types, run after it stopped: every order-type part goes.</summary>
@@ -209,6 +239,7 @@ public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider s
     {
         var safe = new string(o.Header.Title.Select(ch => char.IsLetterOrDigit(ch) ? ch : '-').ToArray()).Trim('-');
         var stamp = o.Header.GeneratedLocal.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture);
+        if (format == "csv") return (ReportFiles.Csv(o.Header, o.Result), $"{safe}-{stamp}.csv", "text/csv; charset=utf-8");
         return format == "xlsx"
             ? (ReportFiles.Excel(o.Header, o.Result), $"{safe}-{stamp}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             : (ReportFiles.Pdf(o.Header, o.Result), $"{safe}-{stamp}.pdf", "application/pdf");
@@ -239,6 +270,39 @@ public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider s
             }, cancellationToken: ct);
         }
         catch (Exception e) { log.LogWarning(e, "Could not record a report run"); return 0; }
+    }
+
+    /// <summary>Distinct values of one field for this report, in the person's scope and period (a filter's choices).</summary>
+    public async Task<List<string>> OptionsAsync(ResolvedReport report, string field, ReportParams p, ReportActor actor, string lang, CancellationToken ct)
+    {
+        Require(actor, "reports.view");
+        if (!actor.Can(report.Source.Permission)) throw new ReportDenied(report.Source.Permission, "Not allowed.", "غير مسموح.");
+        var scope = actor.BranchScope;
+        IReadOnlySet<long>? branches = p.BranchId is { } one ? new HashSet<long> { one } : scope;
+        var (from, to, _) = Period(p, DateTime.UtcNow);
+        await using var conn = await db.OpenAsync(ct);
+        var rows = await report.Source.LoadAsync(new SourceContext { Db = db, Conn = conn, FromUtc = from, ToUtc = to, Branches = branches, Lang = lang, Ct = ct });
+        var values = rows.Select(r => ReportEngine.Display(r.GetValueOrDefault(field))).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x).Take(500).ToList();
+        if (field == "branch")
+        {
+            var q = db.Query(conn).Query("core.branch");
+            if (branches is not null) q = q.WhereIn("branch_id", branches.ToArray());
+            foreach (var n in await q.Select(lang == "ar" ? "name_ar" : "name_en").GetAsync<string?>(cancellationToken: ct))
+                if (!string.IsNullOrWhiteSpace(n) && !values.Contains(n, StringComparer.OrdinalIgnoreCase)) values.Add(n!);
+            values.Sort(StringComparer.OrdinalIgnoreCase);
+        }
+        return values;
+    }
+
+    /// <summary>The file is made after the run is recorded, so it can carry its own run number (NREP-09).</summary>
+    public async Task AttachFileAsync(long runId, string format, byte[] bytes, string name, CancellationToken ct)
+    {
+        if (runId <= 0) return;
+        await using var conn = await db.OpenAsync(ct);
+        await db.Query(conn).Query("reports.report_run").Where("run_id", runId).UpdateAsync(new Dictionary<string, object?>
+        {
+            ["format"] = format, ["file_name"] = name, ["file_bytes"] = bytes.Length <= MaxStoredFileBytes ? bytes : null,
+        }, cancellationToken: ct);
     }
 
     public async Task SetEmailAsync(long runId, string status, string detail, CancellationToken ct)

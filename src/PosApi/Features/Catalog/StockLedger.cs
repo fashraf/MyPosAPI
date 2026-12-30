@@ -24,6 +24,17 @@ public static class StockLedger
         var before = Convert.ToDecimal(row["stock_quantity"] ?? 0m, CultureInfo.InvariantCulture);
         var after = before + delta;
         if (refuseNegative && after < 0) return new Result(true, before, after, Refused: true);
+        if (refuseNegative && delta < 0)
+        {
+            /* Atomic: only takes the units if they are still there when the row is written (a competing sale that got there
+               first leaves too few, and this one is refused instead of both going through). */
+            var took = await q.Query("core.catalog_item").Where("item_id", itemId).Where("stock_quantity", ">=", -delta)
+                .UpdateAsync(new Dictionary<string, object?> { ["updated_at_utc"] = now }, tx, cancellationToken: ct);
+            if (took == 0) return new Result(true, before, after, Refused: true);
+            var fresh = Convert.ToDecimal(await q.Query("core.catalog_item").Where("item_id", itemId).Select("stock_quantity").FirstOrDefaultAsync<decimal>(tx, cancellationToken: ct), CultureInfo.InvariantCulture);
+            before = fresh; after = fresh + delta;
+            if (after < 0) return new Result(true, before, after, Refused: true);
+        }
         var values = new Dictionary<string, object?> { ["stock_quantity"] = after, ["updated_at_utc"] = now };
         /* A delivery re-averages the cost (what is on the shelf at its old cost plus what arrived at the new one). */
         if (unitCostH is { } unit && delta > 0 && kind == "purchase")

@@ -21,10 +21,11 @@ public static class CatalogEndpoints
 
         g.MapGet("/items", ListAsync).RequireAuthorization(PermissionPolicy.For("products.view"));
         g.MapGet("/items/{itemId:long}", GetAsync).RequireAuthorization(PermissionPolicy.For("products.view"));
-        g.MapPost("/items", (JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct) => SaveAsync(null, body, db, numbers, user, ct))
+        g.MapPost("/items", (JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, HttpContext http, CancellationToken ct) => SaveAsync(null, body, db, numbers, user, ct, http))
             .RequireAuthorization(PermissionPolicy.For("products.create"));
         g.MapPut("/items/{itemId:long}", (long itemId, JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct) => SaveAsync(itemId, body, db, numbers, user, ct))
             .RequireAuthorization(PermissionPolicy.For("products.edit"));
+        g.MapDelete("/items/{itemId:long}", DeleteAsync).RequireAuthorization(PermissionPolicy.For("products.delete"));
         g.MapGet("/categories", CategoriesAsync).RequireAuthorization(PermissionPolicy.For("products.view"));
         g.MapPut("/categories/{categoryId:long}", (long categoryId, JsonObject body, IDb db, INumberSeries numbers, CancellationToken ct) => SaveCategoryAsync(categoryId, body, db, numbers, ct)).RequireAuthorization(PermissionPolicy.For("products.edit"));
         g.MapPost("/categories", (JsonObject body, IDb db, INumberSeries numbers, CancellationToken ct) => SaveCategoryAsync(null, body, db, numbers, ct))
@@ -71,7 +72,46 @@ public static class CatalogEndpoints
     }
 
     /// <summary>Create or replace an item with the whole document the editor produced.</summary>
-    private static async Task<IResult> SaveAsync(long? itemId, JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct)
+    /// <summary>
+    /// NQA-07: remove an item that was never used (a test or a mistake). Anything on an invoice, a credit note, a stock
+    /// movement or inside a bundle is history: it is refused with the reason, and can only be deactivated.
+    /// </summary>
+    private static async Task<IResult> DeleteAsync(long itemId, IDb db, HttpContext http, CancellationToken ct)
+    {
+        await using var conn = await db.OpenAsync(ct);
+        var q = db.Query(conn);
+        if (!await q.Query("core.catalog_item").Where("item_id", itemId).ExistsAsync(cancellationToken: ct))
+            return Results.Json(ApiError.Create("not_found", "This item no longer exists.", "هذا الصنف غير موجود."), statusCode: 404);
+        var key = itemId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string? why = null;
+        if (await q.Query("sales.sale_line").Where("item_id", itemId).ExistsAsync(cancellationToken: ct))
+            why = "sold";
+        else if (await q.Query("core.stock_movement").Where("item_id", itemId).ExistsAsync(cancellationToken: ct))
+            why = "stock";
+        else if (await q.Query("core.catalog_item").Where("is_combo", true).WhereNot("item_id", itemId)
+                     .Where(w => w.WhereLike("details_json", $"%\"defaultItemId\":\"{key}\"%").OrWhereLike("details_json", $"%\"itemId\":\"{key}\"%"))
+                     .ExistsAsync(cancellationToken: ct))
+            why = "bundle";
+        if (why is not null)
+            return Results.Json(ApiError.Create("item_in_use",
+                why switch
+                {
+                    "sold" => "This item is on invoices, so it is kept for your records. Deactivate it instead: it leaves the till and the list of active items.",
+                    "stock" => "This item has stock history, so it is kept for your records. Deactivate it instead.",
+                    _ => "This item is part of a bundle. Take it out of the bundle first, or deactivate it.",
+                },
+                why switch
+                {
+                    "sold" => "هذا الصنف موجود في فواتير، لذا يُحتفظ به في سجلاتك. أوقفه بدلًا من ذلك ليختفي من نقطة البيع.",
+                    "stock" => "لهذا الصنف حركات مخزون، لذا يُحتفظ به في سجلاتك. أوقفه بدلًا من ذلك.",
+                    _ => "هذا الصنف جزء من باقة. أخرجه من الباقة أولًا أو أوقفه.",
+                }), statusCode: 409);
+        await q.Query("core.catalog_item").Where("item_id", itemId).DeleteAsync(cancellationToken: ct);
+        http.Items["AuditEntityId"] = key;
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> SaveAsync(long? itemId, JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct, HttpContext? http = null)
     {
         /* A new item gets the next integer id; an id the client made up locally (not a number) is ignored. */
         long id = itemId ?? (long.TryParse(TenantSeeder.S(body, "id"), out var given) ? given : 0);
@@ -85,9 +125,22 @@ public static class CatalogEndpoints
         var setStock = body["setStock"] is JsonValue ss && ss.TryGetValue<bool>(out var flag) && flag;
         body.Remove("setStock");
         var now = DateTime.UtcNow;
+        string? clash = null;
         await db.InTransactionAsync(async (conn, tx) =>
         {
             var q = db.Query(conn);
+            /* NQA-22: a SKU or barcode names one item. A new or changed code that another item already uses is refused,
+               so a scan can never add the wrong one. Old duplicates are left alone until someone edits the code. */
+            foreach (var col in new[] { "sku", "barcode" })
+            {
+                var code = TenantSeeder.S(body, col)?.Trim();
+                if (string.IsNullOrEmpty(code)) continue;
+                var before = id > 0 ? await q.Query("core.catalog_item").Where("item_id", id).Select(col).FirstOrDefaultAsync<string?>(tx) : null;
+                if (string.Equals(before?.Trim(), code, StringComparison.OrdinalIgnoreCase)) continue;
+                var other = q.Query("core.catalog_item").WhereRaw($"lower({col}) = lower(?)", code);
+                if (id > 0) other = other.WhereNot("item_id", id);
+                if (await other.ExistsAsync(tx)) { clash = col; return 0; }
+            }
             if (id <= 0) id = await numbers.NextAsync(conn, tx, "catalog_item");
             body["id"] = id.ToString();
             var row = CatalogRow.From(body, now);
@@ -101,6 +154,12 @@ public static class CatalogEndpoints
             else await q.Query("core.catalog_item").InsertAsync(row, tx);
             return 0;
         }, ct);
+        if (clash is not null)
+            return Results.Json(ApiError.Create(clash == "sku" ? "duplicate_sku" : "duplicate_barcode",
+                clash == "sku" ? "Another item already uses this SKU. Give each item its own code." : "Another item already uses this barcode.",
+                clash == "sku" ? "صنف آخر يستخدم هذا الرمز. اجعل لكل صنف رمزًا خاصًا." : "صنف آخر يستخدم هذا الباركود."), statusCode: 409);
+        /* NQA-16: the audit names the record that was created. */
+        if (http is not null) http.Items["AuditEntityId"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return await GetAsync(id, db, ct);
     }
 

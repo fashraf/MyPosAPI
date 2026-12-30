@@ -93,6 +93,30 @@ public static class SalesEndpoints
                 var now = DateTime.UtcNow;
                 var issuedAt = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
                 var invoiceNumber = invoiceNo.ToString(CultureInfo.InvariantCulture);
+                /* Stock: the till sends what each line takes (a combo takes its parts); items that do not track stock are skipped.
+                   NQA-01: taken before the invoice is signed, and refused when the branch does not allow negative stock (the
+                   till's count is never trusted; two tills selling the last unit: one wins). A sale taken offline already
+                   happened, so it is recorded whatever the stock says. */
+                var allowNegative = await q.Query("core.branch_settings").Where("branch_id", branchKey).Select("allow_negative_stock")
+                    .FirstOrDefaultAsync<bool?>(tx) ?? false;
+                var refuse = !allowNegative && sale["offlineAt"] is null;
+                var moves = body.StockMovements is { Count: > 0 }
+                    ? body.StockMovements
+                    : lines.Select(l => new StockMove(TenantSeeder.S(l, "itemId") ?? "", D(l, "quantity"))).ToList();
+                foreach (var m in moves.GroupBy(m => m.ItemId).Select(g => new StockMove(g.Key, g.Sum(x => x.Quantity))))
+                {
+                    if (!long.TryParse(m.ItemId, out var stockItem) || m.Quantity <= 0) continue;
+                    var moved = await StockLedger.MoveAsync(q, tx, stockItem, -m.Quantity, "sale", $"INV-{invoiceNo}", null, user.Username, now, refuseNegative: refuse);
+                    if (moved.Refused)
+                    {
+                        var name = (await q.Query("core.catalog_item").Where("item_id", stockItem).Select("name_en", "name_ar").GetAsync(tx))
+                            .Cast<IDictionary<string, object?>>().FirstOrDefault();
+                        throw new RuleException(422, "insufficient_stock",
+                            $"Not enough stock for {name?["name_en"]}: {moved.Before.ToString("0.###", CultureInfo.InvariantCulture)} left, {m.Quantity.ToString("0.###", CultureInfo.InvariantCulture)} in this sale.",
+                            $"المخزون غير كافٍ لـ {name?["name_ar"]}: المتبقي {moved.Before.ToString("0.###", CultureInfo.InvariantCulture)} والمطلوب {m.Quantity.ToString("0.###", CultureInfo.InvariantCulture)}.");
+                    }
+                }
+
                 /* ZATCA: signed by the branch's device when it is connected (phase 2), otherwise the phase 1 QR — and only
                    when the business charges VAT (WEB-06: a till that sends its tax snapshot without a stamp is not registered). */
                 /* A branch connected to ZATCA is VAT-registered: it signs every sale that charges VAT, whatever the till's toggle. */
@@ -177,16 +201,6 @@ public static class SalesEndpoints
                         ["sale_id"] = saleId, ["payment_no"] = ++paymentNo, ["method"] = TenantSeeder.S(p, "method") ?? "cash",
                         ["amount_h"] = L(p, "amountH"), ["reference"] = TenantSeeder.S(p, "reference"),
                     }, tx);
-
-                /* Stock: the till sends what each line takes (a combo takes its parts); items that do not track stock are skipped. */
-                var moves = body.StockMovements is { Count: > 0 }
-                    ? body.StockMovements
-                    : lines.Select(l => new StockMove(TenantSeeder.S(l, "itemId") ?? "", D(l, "quantity"))).ToList();
-                foreach (var m in moves.GroupBy(m => m.ItemId).Select(g => new StockMove(g.Key, g.Sum(x => x.Quantity))))
-                {
-                    if (!long.TryParse(m.ItemId, out var stockItem) || m.Quantity <= 0) continue;
-                    await StockLedger.MoveAsync(q, tx, stockItem, -m.Quantity, "sale", $"INV-{invoiceNo}", null, user.Username, now);
-                }
 
                 created = true;
                 return document;

@@ -191,6 +191,25 @@ public static class AuditEndpoints
             .GroupBy("api_path", "http_method")
             .GetAsync(cancellationToken: ct)).ToList();
 
+        /* NQA-25: percentiles and the kind of failure, computed here so every engine gives the same figures. A 4xx is the
+           caller's mistake (wrong password, validation, not allowed) and expected; a 5xx or a failure with no status is ours. */
+        var samples = (await Period().Select("api_path", "http_method", "total_ms", "status_code", "succeeded")
+                .Limit(250_000).GetAsync(cancellationToken: ct))
+            .Cast<IDictionary<string, object?>>()
+            .Select(r => (Key: $"{r["http_method"]} {r["api_path"]}", Ms: Convert.ToInt64(r["total_ms"] ?? 0),
+                Status: r["status_code"] is null ? (int?)null : Convert.ToInt32(r["status_code"]), Ok: Convert.ToBoolean(r["succeeded"] ?? true)))
+            .ToList();
+        static long Pct(List<long> sorted, double p) => sorted.Count == 0 ? 0 : sorted[Math.Clamp((int)Math.Ceiling(p * sorted.Count) - 1, 0, sorted.Count - 1)];
+        static (long P50, long P95, long P99, long Expected, long Unexpected) Spread(IEnumerable<(string Key, long Ms, int? Status, bool Ok)> xs)
+        {
+            var list = xs.ToList();
+            var ms = list.Select(x => x.Ms).OrderBy(x => x).ToList();
+            return (Pct(ms, 0.50), Pct(ms, 0.95), Pct(ms, 0.99),
+                list.LongCount(x => !x.Ok && x.Status is >= 400 and < 500),
+                list.LongCount(x => !x.Ok && x.Status is not (>= 400 and < 500)));
+        }
+        var byKey = samples.GroupBy(x => x.Key).ToDictionary(g => g.Key, g => Spread(g));
+
         // Rating and failure % are computed here, identically on every engine.
         var endpoints = stats
             .Select(r => (IDictionary<string, object?>)r)
@@ -199,8 +218,10 @@ public static class AuditEndpoints
                 var calls = Convert.ToInt64(r["Calls"]);
                 var avg = Convert.ToDouble(r["AvgMs"] ?? 0);
                 var failures = Convert.ToInt64(r["Failures"] ?? 0);
+                var sp = byKey.GetValueOrDefault($"{r["HttpMethod"]} {r["ApiPath"]}");
                 return new
                 {
+                    P50Ms = sp.P50, P95Ms = sp.P95, P99Ms = sp.P99, ExpectedFailures = sp.Expected, UnexpectedFailures = sp.Unexpected,
                     ApiPath = r["ApiPath"], HttpMethod = r["HttpMethod"], Calls = calls,
                     AvgMs = (long)Math.Round(avg),
                     MinMs = Convert.ToInt64(r["MinMs"] ?? 0), MaxMs = Convert.ToInt64(r["MaxMs"] ?? 0),
@@ -226,6 +247,12 @@ public static class AuditEndpoints
         /* AVG comes back as an unrounded decimal on some engines (18.1623…): whole milliseconds on the screen. */
         if (summary is IDictionary<string, object?> sum && sum.TryGetValue("AvgMs", out var avgMs) && avgMs is not null)
             sum["AvgMs"] = (long)Math.Round(Convert.ToDouble(avgMs));
+        var all = Spread(samples);
+        if (summary is IDictionary<string, object?> sm)
+        {
+            sm["P50Ms"] = all.P50; sm["P95Ms"] = all.P95; sm["P99Ms"] = all.P99;
+            sm["ExpectedFailures"] = all.Expected; sm["UnexpectedFailures"] = all.Unexpected;
+        }
         return Results.Ok(new { endpoints, summary });
     }
 

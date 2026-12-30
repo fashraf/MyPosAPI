@@ -36,8 +36,14 @@ public static class ReportEngine
             F(c.Field, "Column");
             if (c.Label is { Length: > 80 }) throw new ReportProblem("label_long", "A heading is at most 80 characters.", "العنوان 80 حرفاً كحد أقصى.");
             if (c.Agg is not null && !Aggs.Contains(c.Agg)) throw new ReportProblem("bad_agg", $"Unknown total '{c.Agg}'.", $"نوع إجمالي غير معروف '{c.Agg}'.");
-            if (c.Agg is "sum" or "avg" && !F(c.Field, "Column").Numeric)
-                throw new ReportProblem("bad_agg", $"{c.Field}: SUM and AVG need a number or amount.", $"{c.Field}: المجموع والمتوسط للأرقام والمبالغ فقط.");
+            var cf = F(c.Field, "Column");
+            if (c.Agg is "sum" or "avg" && !cf.Numeric)
+                throw new ReportProblem("bad_agg", $"{cf.En}: SUM and AVG need a number or amount.", $"{cf.Ar}: المجموع والمتوسط للأرقام والمبالغ فقط.");
+            /* NREP-01: order numbers, hours, unit prices, percentages and balances do not add up. */
+            if (c.Agg == "sum" && !cf.Additive)
+                throw new ReportProblem("bad_agg", $"{cf.En} cannot be added up. Use count, average, lowest or highest.", $"لا يمكن جمع {cf.Ar}. استخدم العدد أو المتوسط أو الأدنى أو الأعلى.");
+            if (c.Agg == "avg" && cf.Role is FieldKind.Identifier or FieldKind.Dimension)
+                throw new ReportProblem("bad_agg", $"{cf.En} has no average. Count it instead.", $"لا يوجد متوسط لـ {cf.Ar}. استخدم العدد.");
         }
         foreach (var g in spec.GroupBy ?? []) F(g, "Group by");
         if ((spec.GroupBy?.Count ?? 0) > 4) throw new ReportProblem("too_many_groups", "Group by at most 4 fields.", "التجميع بـ 4 حقول كحد أقصى.");
@@ -47,7 +53,12 @@ public static class ReportEngine
             if (spec.GroupBy is { Count: > 0 } && !spec.Columns.Any(c => c.Field == s.Field))
                 throw new ReportProblem("bad_sort", "In a grouped report, sort by one of its columns.", "في التقرير المجمّع، رتّب حسب أحد أعمدته.");
         }
-        if (spec.SubtotalBy is not null) F(spec.SubtotalBy, "Subtotal by");
+        if (spec.SubtotalBy is not null)
+        {
+            F(spec.SubtotalBy, "Subtotal by");
+            if (spec.GroupBy is { Count: > 0 } && !spec.GroupBy.Contains(spec.SubtotalBy))
+                throw new ReportProblem("bad_subtotal", "In a grouped report, subtotal by one of the grouping fields.", "في التقرير المجمّع، المجموع الفرعي حسب أحد حقول التجميع.");
+        }
         if (spec.Limit is < 1 or > MaxRows) throw new ReportProblem("bad_limit", $"Row limit between 1 and {MaxRows}.", $"حد الصفوف بين 1 و{MaxRows}.");
         void Check(ReportCondition c, int depth)
         {
@@ -78,26 +89,33 @@ public static class ReportEngine
         {
             var f = source.Field(c.Field)!;
             var grouped = spec.GroupBy is { Count: > 0 };
-            var agg = grouped && !spec.GroupBy!.Contains(c.Field) ? c.Agg ?? (f.Numeric ? "sum" : "count") : null;
+            var agg = grouped && !spec.GroupBy!.Contains(c.Field) ? c.Agg ?? DefaultAgg(f) : null;
             var type = agg is "count" or "count_distinct" ? "number" : f.TypeName;
             return (Def: f, Col: new ResultColumn(c.Field, string.IsNullOrWhiteSpace(c.Label) ? label(f) : c.Label!.Trim(), type, agg), Agg: agg);
         }).ToList();
 
         List<object?[]> table;
+        List<List<Dictionary<string, object?>>> groups = [];
+        Dictionary<object?[], List<Dictionary<string, object?>>> groupOf = new(new RowRef());
         if (spec.GroupBy is { Count: > 0 } groupBy)
         {
-            table = list.GroupBy(r => string.Join("\u001f", groupBy.Select(g => Key(r.GetValueOrDefault(g)))))
-                .Select(gr => columns.Select(c => c.Agg is null ? gr.First().GetValueOrDefault(c.Def.Key) : Aggregate(c.Agg, c.Def, gr.Select(r => r.GetValueOrDefault(c.Def.Key)))).ToArray())
-                .ToList();
+            groups = list.GroupBy(r => string.Join("\u001f", groupBy.Select(g => Key(r.GetValueOrDefault(g))))).Select(g => g.ToList()).ToList();
+            table = groups.Select(gr => columns.Select(c => c.Agg is null ? gr[0].GetValueOrDefault(c.Def.Key) : Aggregate(c.Agg, c.Def, gr, source)).ToArray()).ToList();
+            groupOf = table.Select((r, n) => (r, n)).ToDictionary(x => x.r, x => groups[x.n]);
         }
         else table = list.Select(r => columns.Select(c => r.GetValueOrDefault(c.Def.Key)).ToArray()).ToList();
         /* Each shown row and the source row it came from (detail reports), for sorting or subtotalling by a hidden field.
            Arrays compare by reference, so the map survives sorting. */
-        var origin = spec.GroupBy is { Count: > 0 } ? null : table.Select((r, n) => (r, n)).ToDictionary(x => x.r, x => list[x.n]);
+        var origin = spec.GroupBy is { Count: > 0 } ? null : table.Select((r, n) => (r, n)).ToDictionary(x => x.r, x => list[x.n], new RowRef());
 
         /* Sort: the requested order, then the subtotal field first so its groups sit together. */
         var sorts = (spec.Sort ?? []).ToList();
-        if (spec.SubtotalBy is not null && spec.GroupBy is not { Count: > 0 }) sorts.Insert(0, new ReportSort(spec.SubtotalBy, sorts.FirstOrDefault(s => s.Field == spec.SubtotalBy)?.Dir ?? "asc"));
+        if (spec.SubtotalBy is not null)
+        {
+            var dir = sorts.FirstOrDefault(s => s.Field == spec.SubtotalBy)?.Dir ?? "asc";
+            sorts.RemoveAll(s => s.Field == spec.SubtotalBy);
+            sorts.Insert(0, new ReportSort(spec.SubtotalBy, dir));
+        }
         IOrderedEnumerable<object?[]>? ordered = null;
         foreach (var s in sorts)
         {
@@ -106,9 +124,9 @@ public static class ReportEngine
             if (i >= 0) key = r => r[i];
             else
             {
-                /* Sort by a field that is not shown (detail reports only): look it up on the source row. */
+                /* Sort by a field that is not shown: look it up on the source row (or the group's first row). */
                 var field = s.Field;
-                key = r => origin![r].GetValueOrDefault(field);
+                key = r => (origin is not null ? origin[r] : groupOf[r][0]).GetValueOrDefault(field);
             }
             var desc = string.Equals(s.Dir, "desc", StringComparison.OrdinalIgnoreCase);
             ordered = ordered is null
@@ -121,60 +139,83 @@ public static class ReportEngine
         var truncated = table.Count > limit;
         if (truncated) table = table.Take(limit).ToList();
 
-        object?[]? Totals(IReadOnlyList<object?[]> part) => columns.Any(c => c.Col.Type is "money" or "number")
-            ? columns.Select((c, i) => c.Col.Type is "money" or "number" ? Total(c.Agg, part.Select(r => r[i]).ToList()) : null).ToArray()
-            : null;
+        /* NREP-01: totals are worked out again from the underlying records, never by adding or averaging the lines shown:
+           a grand average order is all sales / all orders (395.00 / 17 = 23.24, not the mean of daily averages 21.25), a
+           count of distinct items is counted again, and hours, order numbers, unit prices and balances get no total. */
+        List<Dictionary<string, object?>> SourceOf(IEnumerable<object?[]> part) =>
+            spec.GroupBy is { Count: > 0 } ? part.SelectMany(r => groupOf[r]).ToList() : part.Select(r => origin![r]).ToList();
+        object?[]? Totals(List<Dictionary<string, object?>> rowsIn)
+        {
+            var cells = columns.Select(c => c.Agg is not null ? Aggregate(c.Agg, c.Def, rowsIn, source)
+                : spec.GroupBy is { Count: > 0 } ? null
+                : c.Def.Additive ? Aggregate("sum", c.Def, rowsIn, source)
+                : c.Def.Role == FieldKind.Ratio ? Aggregate("avg", c.Def, rowsIn, source)
+                : null).ToArray();
+            return cells.Any(x => x is not null) || columns.Any(c => c.Def.Additive || c.Agg is not null) ? cells : null;
+        }
 
         var outRows = new List<ResultRow>();
-        var sub = spec.SubtotalBy is not null && spec.GroupBy is not { Count: > 0 } ? columns.FindIndex(c => c.Def.Key == spec.SubtotalBy) : -1;
-        if (spec.SubtotalBy is not null && spec.GroupBy is not { Count: > 0 })
+        var sub = spec.SubtotalBy is not null ? columns.FindIndex(c => c.Def.Key == spec.SubtotalBy && c.Agg is null) : -1;
+        if (spec.SubtotalBy is not null && table.Count > 0)
         {
-            /* Subtotal field not among the columns: group by its value on the source rows. */
-            object? By(object?[] r) => sub >= 0 ? r[sub] : origin![r].GetValueOrDefault(spec.SubtotalBy);
+            /* NREP-03: subtotals also in grouped reports (daily collections: each day's methods, then the day). A field
+               that is not shown is read from the source rows. */
+            object? By(object?[] r) => sub >= 0 ? r[sub] : (origin is not null ? origin[r] : groupOf[r][0]).GetValueOrDefault(spec.SubtotalBy);
             foreach (var gr in table.GroupBy(r => Key(By(r))))
             {
                 var part = gr.ToList();
                 outRows.AddRange(part.Select(r => new ResultRow("data", r)));
-                var t = Totals(part);
+                var t = Totals(SourceOf(part));
                 if (t is not null) outRows.Add(new ResultRow("subtotal", t, Display(By(part[0]))));
             }
         }
         else outRows.AddRange(table.Select(r => new ResultRow("data", r)));
 
-        return new ReportResult(columns.Select(c => c.Col).ToList(), outRows, Totals(table), table.Count, truncated);
+        /* The grand total covers every record that matched, also when only the first rows are shown. */
+        return new ReportResult(columns.Select(c => c.Col).ToList(), outRows, list.Count == 0 ? null : Totals(list), table.Count, truncated);
     }
 
-    private static object? Aggregate(string agg, FieldDef f, IEnumerable<object?> values)
+    /// <summary>How a column adds up in a grouped report when the person did not choose.</summary>
+    public static string DefaultAgg(FieldDef f) => f.Role switch
     {
-        var v = values.ToList();
+        FieldKind.Measure or FieldKind.Strict => "sum",
+        FieldKind.Ratio or FieldKind.NonAdditive => "avg",
+        FieldKind.Identifier => "count_distinct",
+        _ => f.Numeric ? "count_distinct" : "count",
+    };
+
+    private static decimal? Num(object? v) => v is null || v is "" ? null : Convert.ToDecimal(v, CultureInfo.InvariantCulture);
+    private static object Out(FieldDef f, decimal v) => f.Type == FieldType.Money ? (long)Math.Round(v, MidpointRounding.AwayFromZero) : Math.Round(v, 2, MidpointRounding.AwayFromZero);
+
+    /// <summary>One aggregate over source records (a group, a subtotal part or everything).</summary>
+    public static object? Aggregate(string agg, FieldDef f, IReadOnlyList<Dictionary<string, object?>> rows, DataSource source)
+    {
+        var v = rows.Select(r => r.GetValueOrDefault(f.Key)).ToList();
         switch (agg)
         {
             case "count": return (decimal)v.Count(x => x is not null && x is not "");
             case "count_distinct": return (decimal)v.Where(x => x is not null && x is not "").Select(Key).Distinct().Count();
         }
-        var nums = v.Where(x => x is not null).ToList();
-        if (nums.Count == 0) return null;
-        if (f.Type == FieldType.Money)
+        /* A ratio is its numerator over its denominator at every level (weighted), times its scale (100 for a percent). */
+        if (f.Role == FieldKind.Ratio && f.Num is not null && f.Den is not null && agg is "avg" or "sum")
         {
-            var h = nums.Select(x => Convert.ToDecimal(x, CultureInfo.InvariantCulture)).ToList();
-            return agg switch { "sum" => (long)h.Sum(), "avg" => (long)Math.Round(h.Average()), "min" => (long)h.Min(), "max" => (long)h.Max(), _ => null };
+            var den = rows.Sum(r => Num(r.GetValueOrDefault(f.Den)) ?? 0);
+            if (den == 0) return null;
+            /* A part that is unknown (no cost recorded) makes the ratio unknown, not a made-up 100%. */
+            if (rows.Any(r => r.GetValueOrDefault(f.Num) is null && (Num(r.GetValueOrDefault(f.Den)) ?? 0) != 0)) return null;
+            var num = rows.Sum(r => Num(r.GetValueOrDefault(f.Num)) ?? 0);
+            return Out(f, num * f.Scale / den);
         }
         if (f.Numeric)
         {
-            var d = nums.Select(x => Convert.ToDecimal(x, CultureInfo.InvariantCulture)).ToList();
-            return agg switch { "sum" => d.Sum(), "avg" => Math.Round(d.Average(), 2), "min" => d.Min(), "max" => d.Max(), _ => null };
+            if (agg == "sum" && f.Role == FieldKind.Strict && v.Any(x => x is null)) return null;
+            var d = v.Select(Num).Where(x => x is not null).Select(x => x!.Value).ToList();
+            if (d.Count == 0) return null;
+            return agg switch { "sum" => Out(f, d.Sum()), "avg" => Out(f, d.Average()), "min" => Out(f, d.Min()), "max" => Out(f, d.Max()), _ => null };
         }
-        var sorted = nums.OrderBy(x => x, Comparer.Instance).ToList();
+        var sorted = v.Where(x => x is not null && x is not "").OrderBy(x => x, Comparer.Instance).ToList();
+        if (sorted.Count == 0) return null;
         return agg switch { "min" => sorted.First(), "max" => sorted.Last(), _ => null };
-    }
-
-    private static object? Total(string? agg, IReadOnlyList<object?> values)
-    {
-        var nums = values.Where(x => x is not null).Select(x => Convert.ToDecimal(x, CultureInfo.InvariantCulture)).ToList();
-        if (nums.Count == 0) return null;
-        var isMoney = values.FirstOrDefault(x => x is not null) is long;
-        decimal t = agg switch { "avg" => Math.Round(nums.Average(), 2), "min" => nums.Min(), "max" => nums.Max(), _ => nums.Sum() };
-        return isMoney ? (object)(long)Math.Round(t) : t;   /* (object): a plain ?: would make both decimal */
     }
 
     public static bool Match(ReportCondition c, Dictionary<string, object?> row, DataSource source)
@@ -260,6 +301,13 @@ public static class ReportEngine
         IFormattable n => n.ToString(null, CultureInfo.InvariantCulture),
         _ => v.ToString() ?? "",
     };
+
+    /// <summary>Shown rows are arrays: keyed by the array itself, so the map survives sorting.</summary>
+    private sealed class RowRef : IEqualityComparer<object?[]>
+    {
+        public bool Equals(object?[]? a, object?[]? b) => ReferenceEquals(a, b);
+        public int GetHashCode(object?[] o) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
+    }
 
     private sealed class Comparer : IComparer<object?>
     {

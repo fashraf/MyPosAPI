@@ -316,7 +316,7 @@ public static class RestaurantSessionEndpoints
     }
 
     /// <summary>Opening + cash taken − change given + additions − expenses − withdrawals − transfers.</summary>
-    private static async Task<JsonObject> CashBreakdown(QueryFactory q, IDictionary<string, object?> s, DbTransaction? tx, CancellationToken ct = default)
+    internal static async Task<JsonObject> CashBreakdown(QueryFactory q, IDictionary<string, object?> s, DbTransaction? tx, CancellationToken ct = default)
     {
         var id = Convert.ToInt64(s["session_id"]);
         /* Cash taken this day: sales still standing, plus sales cancelled on a later day (that cash was collected here). */
@@ -334,7 +334,9 @@ public static class RestaurantSessionEndpoints
         long M(string t) => movements.GetValueOrDefault(t);
         var opening = Convert.ToInt64(s["opening_balance_h"]);
         /* Cash handed back for returns during this day. */
-        var refunds = (await q.Query("sales.credit_note").Where("session_id", id).Where("refund_method", "cash").SumAsync<long?>("total_h", tx) ?? 0) + lateVoids;
+        /* NQA-04: the cash part of each note (a split refund gives only part back in cash); older notes: all of a cash one. */
+        var refunds = (await q.Query("sales.credit_note").Where("session_id", id)
+            .SelectRaw("SUM(COALESCE(cash_refund_h, CASE WHEN refund_method = 'cash' THEN total_h ELSE 0 END)) AS cash").FirstOrDefaultAsync<long?>(tx) ?? 0) + lateVoids;
         var expected = opening + cashSales + M("addition") - refunds - M("expense") - M("withdrawal") - M("transfer");
         return new JsonObject
         {

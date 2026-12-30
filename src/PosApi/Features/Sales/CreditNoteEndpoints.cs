@@ -34,6 +34,14 @@ public static class CreditNoteEndpoints
         return Results.Ok(rows.Cast<IDictionary<string, object?>>().Select(Doc));
     }
 
+    /// <summary>A note's refunds by method: its "refunds" list, or the whole total by its one method.</summary>
+    private static List<(string Method, long Amount)> Parts(JsonObject? note, string method, long total)
+    {
+        var list = (note?["refunds"] as JsonArray)?.OfType<JsonObject>()
+            .Select(r => (TenantSeeder.S(r, "method") ?? "cash", L(r, "amountH"))).Where(r => r.Item2 > 0).ToList();
+        return list is { Count: > 0 } ? list : [(method, total)];
+    }
+
     private static async Task<IResult> IssueAsync(long saleId, ReturnBody body, IDb db, INumberSeries numbers, ICurrentUser user,
         PosApi.Features.Zatca.ZatcaService zatca, CancellationToken ct)
     {
@@ -80,10 +88,43 @@ public static class CreditNoteEndpoints
                         throw new Rule(422, "over_return", "You cannot return more than was sold and not already returned.", "لا يمكن إرجاع أكثر مما بيع ولم يُرجع.");
                 }
 
+                /* NQA-04: what is returned is checked here, never taken on trust from the till: something to refund, no more
+                   than is left on the invoice, and each method gets back at most what was paid with it (5 card + 20 cash
+                   paid: at most 5 to card and 20 in cash), after every earlier note. */
+                var noteTotal = L(note, "totalH");
+                if (noteTotal <= 0)
+                    throw new Rule(422, "nothing_to_refund", "There is nothing to refund: choose at least one item to return.", "لا يوجد ما يُسترد: اختر صنفًا واحدًا على الأقل.");
+                var paidBy = new Dictionary<string, long>();
+                foreach (var p in (sale["payments"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
+                {
+                    var m = TenantSeeder.S(p, "method") ?? "cash";
+                    paidBy[m] = paidBy.GetValueOrDefault(m) + L(p, "amountH");
+                }
+                var saleTotal = L(sale, "totalH");
+                long refundedBefore = 0;
+                foreach (var prev in (await q.Query("sales.credit_note").Where("sale_id", saleId).Select("document_json", "refund_method", "total_h").GetAsync(tx)).Cast<IDictionary<string, object?>>())
+                {
+                    refundedBefore += Convert.ToInt64(prev["total_h"]);
+                    foreach (var (m, a) in Parts(CatalogEndpoints.Parse(prev["document_json"]), (string?)prev["refund_method"] ?? "cash", Convert.ToInt64(prev["total_h"])))
+                        paidBy[m] = Math.Max(0, paidBy.GetValueOrDefault(m) - a);
+                }
+                if (saleTotal > 0 && refundedBefore + noteTotal > saleTotal)
+                    throw new Rule(422, "over_refund", "This would refund more than is left on the invoice.", "هذا يسترد أكثر من المتبقي في الفاتورة.");
+                var parts = Parts(note, refund, noteTotal);
+                if (parts.Sum(x => x.Amount) != noteTotal)
+                    throw new Rule(422, "refund_mismatch", "The refund parts do not add up to the amount returned.", "أجزاء الاسترداد لا تساوي المبلغ المرتجع.");
+                foreach (var (m, a) in parts)
+                    if (a > paidBy.GetValueOrDefault(m))
+                        throw new Rule(422, "refund_over_method",
+                            $"Only {(paidBy.GetValueOrDefault(m) / 100m).ToString("0.00", CultureInfo.InvariantCulture)} was paid by {m} and not yet refunded.",
+                            $"المدفوع بطريقة {m} ولم يُسترد بعد {(paidBy.GetValueOrDefault(m) / 100m).ToString("0.00", CultureInfo.InvariantCulture)} فقط.");
+                var cashBack = parts.Where(x => x.Method == "cash").Sum(x => x.Amount);
+                refund = parts.OrderByDescending(x => x.Amount).First().Method;
+
                 /* A cash refund comes out of today's drawer, so the restaurant must be open. */
                 object? open = await q.Query("sales.restaurant_session").Where("branch_id", branchId).Where("status", "open").Select("session_id").FirstOrDefaultAsync(tx);
                 long? sessionId = open is null ? null : Convert.ToInt64(((IDictionary<string, object?>)open)["session_id"]);
-                if (refund == "cash" && sessionId is null)
+                if (cashBack > 0 && sessionId is null)
                     throw new Rule(409, "restaurant_closed", "Open the restaurant to give a cash refund.", "افتح المطعم لإرجاع مبلغ نقدي.");
 
                 var noteNo = await numbers.NextAsync(conn, tx, "credit_note");
@@ -106,7 +147,7 @@ public static class CreditNoteEndpoints
 
                 await q.Query("sales.credit_note").InsertAsync(new Dictionary<string, object?>
                 {
-                    ["note_no"] = noteNo, ["sale_id"] = saleId, ["session_id"] = sessionId, ["branch_id"] = branchId, ["refund_method"] = refund,
+                    ["note_no"] = noteNo, ["sale_id"] = saleId, ["session_id"] = sessionId, ["branch_id"] = branchId, ["refund_method"] = refund, ["cash_refund_h"] = cashBack,
                     ["subtotal_h"] = L(note, "subtotalH"), ["tax_h"] = L(note, "taxH"), ["total_h"] = L(note, "totalH"), ["reason"] = reason,
                     ["issued_by"] = TenantSeeder.S(doc, "issuedBy"), ["idempotency_key"] = body.IdempotencyKey,
                     ["document_json"] = doc.ToJsonString(), ["issued_at_utc"] = now,
