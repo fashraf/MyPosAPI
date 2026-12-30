@@ -10,7 +10,7 @@ namespace PosApi.Features.Finance;
 public sealed record OpenDrawerRequest(string BranchId, long OpeningCashH);
 public sealed record CloseDrawerRequest(long CountedCashH, string? Note);
 public sealed record RecordSettlementRequest(
-    string? BranchId, long CardSalesH, long DepositH, DateOnly SettledOn, string? Note);
+    string? BranchId, long CardSalesH, long? DepositH, DateOnly SettledOn, string? Note);
 
 public static class CashEndpoints
 {
@@ -236,6 +236,11 @@ public static class CashEndpoints
         RecordSettlementRequest request, ISqlConnectionFactory db,
         ICurrentUser current, CancellationToken ct = default)
     {
+        /* NQA-14: an empty deposit is missing, never zero (it read as a 100 % fee). */
+        if (request.DepositH is null)
+            return Results.Json(ApiError.Create("deposit_required", "Enter the amount the bank deposited.", "أدخل المبلغ الذي أودعه البنك."), statusCode: 422);
+        if (request.CardSalesH <= 0 || request.DepositH < 0 || request.DepositH > request.CardSalesH)
+            return Results.Json(ApiError.Create("bad_settlement", "The deposit must be between zero and the card takings.", "يجب أن يكون الإيداع بين صفر وإجمالي مبيعات البطاقات."), statusCode: 422);
         var parameters = new DynamicParameters();
         parameters.Add("@BranchId", request.BranchId);
         parameters.Add("@CardSalesH", request.CardSalesH);

@@ -59,6 +59,7 @@ public static partial class TenantStoreEndpoints
 
             var now = DateTime.UtcNow;
             var who = user.UserId;
+            SliceRules.Problem? rejected = null;
             var (status, row) = await db.InTransactionAsync(async (conn, tx) =>
             {
                 var q = db.Query(conn);
@@ -66,6 +67,9 @@ public static partial class TenantStoreEndpoints
                     .Cast<IDictionary<string, object?>>().FirstOrDefault();
                 var currentRev = current is null ? 0L : Convert.ToInt64(current["revision"]);
                 if (currentRev != body.BaseRevision) return (409, current);
+                /* NQA-11/12/13: what changed in this save is checked on the server too. */
+                var before = current?["data_json"] is string cj ? JsonNode.Parse(cj) : null;
+                if (SliceRules.Check(name, body.Data, before) is { } problem) { rejected = problem; return (422, current); }
 
                 var values = new Dictionary<string, object?>
                     { ["revision"] = currentRev + 1, ["data_json"] = json, ["updated_at_utc"] = now, ["updated_by"] = who };
@@ -84,6 +88,8 @@ public static partial class TenantStoreEndpoints
                 return (200, (IDictionary<string, object?>?)values);
             }, ct);
 
+            if (status == 422 && rejected is not null)
+                return Results.Json(ApiError.Create(rejected.Code, rejected.En, rejected.Ar), statusCode: 422);
             return status == 409
                 ? Results.Json(new { code = "conflict", messageEn = "Another device saved this first.", current = row is null ? null : Shape(row) }, statusCode: 409)
                 : Results.Ok(Shape(row!));

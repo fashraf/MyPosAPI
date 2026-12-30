@@ -25,6 +25,7 @@ public static class CatalogEndpoints
             .RequireAuthorization(PermissionPolicy.For("products.create"));
         g.MapPut("/items/{itemId:long}", (long itemId, JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct) => SaveAsync(itemId, body, db, numbers, user, ct))
             .RequireAuthorization(PermissionPolicy.For("products.edit"));
+        g.MapDelete("/items/{itemId:long}", DeleteAsync).RequireAuthorization(PermissionPolicy.For("products.delete"));
         g.MapGet("/categories", CategoriesAsync).RequireAuthorization(PermissionPolicy.For("products.view"));
         g.MapPut("/categories/{categoryId:long}", (long categoryId, JsonObject body, IDb db, INumberSeries numbers, CancellationToken ct) => SaveCategoryAsync(categoryId, body, db, numbers, ct)).RequireAuthorization(PermissionPolicy.For("products.edit"));
         g.MapPost("/categories", (JsonObject body, IDb db, INumberSeries numbers, CancellationToken ct) => SaveCategoryAsync(null, body, db, numbers, ct))
@@ -71,6 +72,45 @@ public static class CatalogEndpoints
     }
 
     /// <summary>Create or replace an item with the whole document the editor produced.</summary>
+    /// <summary>
+    /// NQA-07: remove an item that was never used (a test or a mistake). Anything on an invoice, a credit note, a stock
+    /// movement or inside a bundle is history: it is refused with the reason, and can only be deactivated.
+    /// </summary>
+    private static async Task<IResult> DeleteAsync(long itemId, IDb db, HttpContext http, CancellationToken ct)
+    {
+        await using var conn = await db.OpenAsync(ct);
+        var q = db.Query(conn);
+        if (!await q.Query("core.catalog_item").Where("item_id", itemId).ExistsAsync(cancellationToken: ct))
+            return Results.Json(ApiError.Create("not_found", "This item no longer exists.", "هذا الصنف غير موجود."), statusCode: 404);
+        var key = itemId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string? why = null;
+        if (await q.Query("sales.sale_line").Where("item_id", itemId).ExistsAsync(cancellationToken: ct))
+            why = "sold";
+        else if (await q.Query("core.stock_movement").Where("item_id", itemId).ExistsAsync(cancellationToken: ct))
+            why = "stock";
+        else if (await q.Query("core.catalog_item").Where("is_combo", true).WhereNot("item_id", itemId)
+                     .Where(w => w.WhereLike("details_json", $"%\"defaultItemId\":\"{key}\"%").OrWhereLike("details_json", $"%\"itemId\":\"{key}\"%"))
+                     .ExistsAsync(cancellationToken: ct))
+            why = "bundle";
+        if (why is not null)
+            return Results.Json(ApiError.Create("item_in_use",
+                why switch
+                {
+                    "sold" => "This item is on invoices, so it is kept for your records. Deactivate it instead: it leaves the till and the list of active items.",
+                    "stock" => "This item has stock history, so it is kept for your records. Deactivate it instead.",
+                    _ => "This item is part of a bundle. Take it out of the bundle first, or deactivate it.",
+                },
+                why switch
+                {
+                    "sold" => "هذا الصنف موجود في فواتير، لذا يُحتفظ به في سجلاتك. أوقفه بدلًا من ذلك ليختفي من نقطة البيع.",
+                    "stock" => "لهذا الصنف حركات مخزون، لذا يُحتفظ به في سجلاتك. أوقفه بدلًا من ذلك.",
+                    _ => "هذا الصنف جزء من باقة. أخرجه من الباقة أولًا أو أوقفه.",
+                }), statusCode: 409);
+        await q.Query("core.catalog_item").Where("item_id", itemId).DeleteAsync(cancellationToken: ct);
+        http.Items["AuditEntityId"] = key;
+        return Results.NoContent();
+    }
+
     private static async Task<IResult> SaveAsync(long? itemId, JsonObject body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct, HttpContext? http = null)
     {
         /* A new item gets the next integer id; an id the client made up locally (not a number) is ignored. */

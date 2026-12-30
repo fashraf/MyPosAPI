@@ -80,7 +80,7 @@ public static class ReportFiles
                     {
                         t.Item().AlignRight().Text($"{T(h, "Period", "الفترة")}: {h.Period}").FontSize(8.5f);
                         t.Item().AlignRight().Text($"{T(h, "Generated", "أُعدّ في")}: {h.GeneratedLocal:yyyy-MM-dd HH:mm} · {h.Zone}").FontSize(8f).FontColor("#4b5563");
-                        if (h.RunId is { } id) t.Item().AlignRight().Text($"{T(h, "Run", "التشغيل")} #{id} · {r.RowCount} {T(h, "rows", "صف")}").FontSize(8f).FontColor("#4b5563");
+                        if (h.RunId is { } id) t.Item().AlignRight().Text($"{T(h, "Run", "التشغيل")} #{id} · {r.RowCount} {(r.RowCount == 1 ? T(h, "row", "صف") : T(h, "rows", "صفوف"))}").FontSize(8f).FontColor("#4b5563");
                     });
                 });
                 /* NREP-08: every filter used is printed, so the scope on paper is the scope of the numbers. */
@@ -134,7 +134,7 @@ public static class ReportFiles
             {
                 row.RelativeItem().Text(t =>
                 {
-                    t.Span($"{T(h, "Generated", "أُعدّ")} {h.GeneratedLocal:yyyy-MM-dd HH:mm} ({h.Zone}){(h.GeneratedBy is null ? "" : $" · {h.GeneratedBy}")}{(h.RunId is { } rid ? $" · #{rid}" : "")}")
+                    t.Span($"{T(h, "Generated", "أُعدّ")} {h.GeneratedLocal:yyyy-MM-dd HH:mm} · {h.Zone}{(h.GeneratedBy is null ? "" : $" · {h.GeneratedBy}")}{(h.RunId is { } rid ? $" · #{rid}" : "")}")
                         .FontSize(7.5f).FontColor("#6b7280");
                 });
                 row.RelativeItem().AlignCenter().Text(t =>
@@ -164,7 +164,7 @@ public static class ReportFiles
         ws.Cell(2, 1).Value = h.Title; ws.Range(2, 1, 2, Math.Max(cols, 1)).Merge().Style.Font.SetBold().Font.SetFontSize(12);
         ws.Range(3, 1, 3, Math.Max(cols, 1)).Merge();
         ws.Cell(3, 1).Value = $"{T(h, "Scope", "النطاق")}: {h.Branch}{(h.Filters is null ? "" : " · " + h.Filters)} · {T(h, "Period", "الفترة")}: {h.Period}";
-        ws.Cell(4, 1).Value = $"{T(h, "Generated", "أُعدّ في")}: {h.GeneratedLocal:yyyy-MM-dd HH:mm} ({h.Zone}){(h.GeneratedBy is null ? "" : $" · {h.GeneratedBy}")}{(h.RunId is { } rid ? $" · {T(h, "Run", "التشغيل")} #{rid}" : "")} · {r.RowCount} {T(h, "rows", "صف")} · Powered by Nazad";
+        ws.Cell(4, 1).Value = $"{T(h, "Generated", "أُعدّ في")}: {h.GeneratedLocal:yyyy-MM-dd HH:mm} · {h.Zone}{(h.GeneratedBy is null ? "" : $" · {h.GeneratedBy}")}{(h.RunId is { } rid ? $" · {T(h, "Run", "التشغيل")} #{rid}" : "")} · {r.RowCount} {(r.RowCount == 1 ? T(h, "row", "صف") : T(h, "rows", "صفوف"))} · Powered by Nazad";
         ws.Range(4, 1, 4, Math.Max(cols, 1)).Merge().Style.Font.SetFontColor(XLColor.Gray);
         const int head = 6;
         for (var i = 0; i < cols; i++)
@@ -190,6 +190,7 @@ public static class ReportFiles
                     case null: break;
                     case long hh when type == "money": cell.Value = hh / 100m; cell.Style.NumberFormat.Format = "#,##0.00"; break;
                     case decimal dm when type == "money": cell.Value = dm / 100m; cell.Style.NumberFormat.Format = "#,##0.00"; break;
+                    case string sn when BusinessNo(r.Columns[i].Key, sn) is { } no: cell.Value = no; cell.Style.NumberFormat.Format = "0"; break;
                     case decimal d: cell.Value = d; cell.Style.NumberFormat.Format = d % 1 == 0 ? "#,##0" : "#,##0.##"; break;
                     case DateOnly dd: cell.Value = dd.ToDateTime(TimeOnly.MinValue); cell.Style.DateFormat.Format = "yyyy-mm-dd"; break;
                     case DateTime t: cell.Value = t; cell.Style.DateFormat.Format = "yyyy-mm-dd hh:mm"; break;
@@ -238,6 +239,7 @@ public static class ReportFiles
                     case null: break;
                     case long hh when r.Columns[i].Type == "money": c.Value = hh / 100m; c.Style.NumberFormat.Format = "0.00"; break;
                     case decimal dm when r.Columns[i].Type == "money": c.Value = dm / 100m; c.Style.NumberFormat.Format = "0.00"; break;
+                    case string sn when BusinessNo(r.Columns[i].Key, sn) is { } no: c.Value = no; break;
                     case decimal d: c.Value = d; break;
                     case DateOnly dd: c.Value = dd.ToDateTime(TimeOnly.MinValue); c.Style.DateFormat.Format = "yyyy-mm-dd"; break;
                     case DateTime t: c.Value = t; c.Style.DateFormat.Format = "yyyy-mm-dd hh:mm"; break;
@@ -256,6 +258,11 @@ public static class ReportFiles
     }
 
     /// <summary>The records as CSV (UTF-8 with BOM so Excel reads Arabic): a parameters line, headings, one line per record.</summary>
+    /// <summary>Invoice, credit note and other business numbers are numbers in Excel (sortable, no green "number stored as text" flags).</summary>
+    private static long? BusinessNo(string key, string value) =>
+        key.EndsWith("_no", StringComparison.Ordinal) && value.Length is > 0 and < 16 && value.All(char.IsAsciiDigit)
+            ? long.Parse(value, CultureInfo.InvariantCulture) : null;
+
     private const string Quote = "\u0022";
     private static readonly char[] CsvSpecial = [',', '\u0022', '\n', '\r'];
 
@@ -272,6 +279,8 @@ public static class ReportFiles
                 long hh when r.Columns[i].Type == "money" => (hh / 100m).ToString("0.00", CultureInfo.InvariantCulture),
                 decimal dm when r.Columns[i].Type == "money" => (dm / 100m).ToString("0.00", CultureInfo.InvariantCulture),
                 bool b => b ? "true" : "false",
+                decimal n => n.ToString("0.####", CultureInfo.InvariantCulture),
+                double n => n.ToString("0.####", CultureInfo.InvariantCulture),
                 _ => ReportEngine.Display(v),
             }))).Append('\n');
         return [0xEF, 0xBB, 0xBF, .. System.Text.Encoding.UTF8.GetBytes(sb.ToString())];

@@ -153,7 +153,7 @@ public static class ClientReportEndpoints
         return Results.Ok(DataSources.All.Where(s => a.Can(s.Permission)).Select(s => new
         {
             key = s.Key, name = l == "ar" ? s.Ar : s.En, dated = s.Dated,
-            fields = s.Fields.Where(f => orderTypes || !f.OrderTypeOnly).Select(f => new { key = f.Key, label = l == "ar" ? f.Ar : f.En, type = f.TypeName }),
+            fields = s.Fields.Where(f => orderTypes || !f.OrderTypeOnly).Select(f => new { key = f.Key, label = l == "ar" ? f.Ar : f.En, type = f.TypeName, role = f.RoleName }),
         }));
     }
 
@@ -593,9 +593,16 @@ public static class ClientReportEndpoints
 
     /* ------------------------------------------------------------------ history and audit */
 
-    private static object RunDoc(IDictionary<string, object?> r) => new
+    /* NQA-24: a ready-made report is named in the reader's language (the stored name is in the language it ran in). */
+    private static object? NameIn(IDictionary<string, object?> r, string? lang) =>
+        lang is not null && r["report_kind"] as string == "generic" && GenericReports.Find(r["report_key"] as string ?? "") is { } g
+            ? (lang == "ar" ? g.Ar : g.En) : r["report_name"];
+
+    private static object RunDoc(IDictionary<string, object?> r) => RunDoc(r, null);
+
+    private static object RunDoc(IDictionary<string, object?> r, string? lang) => new
     {
-        id = r["run_id"], reportKind = r["report_kind"], reportKey = r["report_key"], reportName = r["report_name"], scheduleId = r["schedule_id"],
+        id = r["run_id"], reportKind = r["report_kind"], reportKey = r["report_key"], reportName = NameIn(r, lang), scheduleId = r["schedule_id"],
         trigger = r["trigger"], executedBy = r["executed_by"], branchId = r["branch_id"], periodFromUtc = r["period_from_utc"], periodToUtc = r["period_to_utc"],
         startedAtUtc = r["started_at_utc"], durationMs = r["duration_ms"], rowCount = r["row_count"], status = r["status"], error = r["error"], format = r["format"],
         fileName = r["file_name"], hasFile = r.TryGetValue("has_file", out var hf) && hf is true, emailStatus = r["email_status"], emailDetail = r["email_detail"],
@@ -605,7 +612,7 @@ public static class ClientReportEndpoints
         "period_to_utc", "started_at_utc", "duration_ms", "row_count", "status", "error", "format", "file_name", "email_status", "email_detail"];
 
     private static async Task<IResult> HistoryAsync(IDb db, ReportService svc, ICurrentUser u, HttpContext http, string? kind, string? key, string? status, string? trigger,
-        long? scheduleId, DateOnly? from, DateOnly? to, int? page, CancellationToken ct)
+        long? scheduleId, DateOnly? from, DateOnly? to, int? page, string? lang, CancellationToken ct)
     {
         var a = Actor(u, http);
         try { ReportService.Require(a, "reports.history"); }
@@ -625,7 +632,7 @@ public static class ClientReportEndpoints
         var p = Math.Max(1, page ?? 1);
         var total = await q.Clone().CountAsync<long>(cancellationToken: ct);
         var rows = await q.Select(RunCols).SelectRaw("(file_bytes is not null) as has_file").OrderByDesc("run_id").Offset((p - 1) * size).Limit(size).GetAsync(cancellationToken: ct);
-        return Results.Ok(new { total, page = p, size, items = rows.Cast<IDictionary<string, object?>>().Select(RunDoc) });
+        return Results.Ok(new { total, page = p, size, items = rows.Cast<IDictionary<string, object?>>().Select(x => RunDoc(x, Lang(lang, http))) });
     }
 
     private static async Task<IResult> HistoryOneAsync(long id, IDb db, ReportService svc, ICurrentUser u, HttpContext http, CancellationToken ct)

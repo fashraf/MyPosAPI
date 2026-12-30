@@ -188,10 +188,9 @@ public sealed class MenuWorker(IServiceProvider services, ILogger<MenuWorker> lo
 
     public static string ReasonText(string? reason) => reason switch
     {
-        "feature_off" => "AI menu reading is switched off for the platform.",
-        "kill_switch" => "AI menu reading is paused by the platform administrator.",
-        "client_off" => "AI menu reading is not switched on for this business.",
-        "no_key" => "AI menu reading is not set up yet (no Anthropic key).",
-        _ => "AI menu reading is not available.",
+        /* NQA-09: said in the owner's terms; which provider or key sits behind it is the platform's business (Ayn shows it). */
+        "feature_off" or "kill_switch" or "no_key" => "Reading photos and PDFs is not available right now. Excel and typing your items still work.",
+        "client_off" => "Reading photos and PDFs is not switched on for your business. Excel and typing your items still work.",
+        _ => "Reading photos and PDFs is not available right now. Excel and typing your items still work.",
     };
 }
