@@ -121,8 +121,8 @@ public static class GenericReports
             new("branches", [C("branch"), C("orders"), C("sales"), C("avg_ticket"), C("discounts"), C("tax"), C("voids"), C("refunds"), C("net")], null, null, [Desc("sales")]), []),
 
         new("refunds", "adjustments", "Refunds", "المرتجعات",
-            "Every refund (credit note) with its reason.", "كل استرداد (إشعار دائن) مع سببه.", "Credit note, invoice, date, branch, refunded as, total, reason, by.", "الإشعار، الفاتورة، التاريخ، الفرع، طريقة الاسترداد، الإجمالي، السبب، بواسطة.",
-            new("refunds", [C("note_no"), C("invoice_no"), C("issued_at"), C("branch"), C("method"), C("total"), C("reason"), C("issued_by")], null, null, [Asc("issued_at")], "date"), ["branch", "method"]),
+            "Every credit note — item returns and full cancellations — with its type and reason (matches ZATCA Detail).", "كل إشعار دائن — المرتجعات والإلغاءات الكاملة — مع نوعه وسببه (يطابق تفاصيل زاتكا).", "Credit note, type, invoice, date, branch, refunded as, total, reason, by.", "الإشعار، النوع، الفاتورة، التاريخ، الفرع، طريقة الاسترداد، الإجمالي، السبب، بواسطة.",
+            new("refunds", [C("note_no"), C("type"), C("invoice_no"), C("issued_at"), C("branch"), C("method"), C("total"), C("reason"), C("issued_by")], null, null, [Asc("issued_at")], "date"), ["branch", "method", "type"]),
         new("discounts", "adjustments", "Discounts given", "الخصومات الممنوحة",
             "Orders with a discount, and who gave it.", "الطلبات التي عليها خصم ومن منحه.", "Invoice, date and time, cashier, subtotal, discount, total.", "الفاتورة، الوقت، الكاشير، المجموع، الخصم، الإجمالي.",
             new("sales", [C("invoice_no"), C("sold_at"), C("branch"), C("cashier"), C("subtotal"), C("discount"), C("total")], And(NotVoided, Op("discount", "gt", 0)), null, [Desc("discount")], "cashier"),
