@@ -85,6 +85,7 @@ public static class ClientReportEndpoints
     {
         title = o.Header.Title, business = o.Header.Business, branch = o.Header.Branch, period = o.PeriodLabel,
         generatedAt = o.Header.GeneratedLocal.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), zone = o.Header.Zone, filters = o.Header.Filters, runId = o.Header.RunId,
+        summary = ReportEmail.Tiles(o).Select(t => new { label = t.Label, value = t.Value, sub = t.Sub }),
         columns = Columns(o.Result),
         rows = o.Result.Rows.Select(r => new { kind = r.Kind, group = r.Group, cells = r.Cells.Select(Cell) }),
         totals = o.Result.Totals?.Select(Cell), rowCount = o.Result.RowCount, truncated = o.Result.Truncated, durationMs = o.DurationMs,

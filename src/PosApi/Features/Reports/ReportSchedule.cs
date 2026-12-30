@@ -1,3 +1,4 @@
+using System.Text;
 using System.Globalization;
 using System.Net;
 using System.Text.RegularExpressions;
@@ -125,35 +126,71 @@ public static class ScheduleClock
     }
 }
 
-/// <summary>The email that carries a report: logo, business, title, period, a short summary, the file attached.</summary>
+/// <summary>
+/// The email that carries a report: a summary card in the style of the platform report (business · report, title,
+/// period and time zone, then the figures as tiles), the PDF / Excel / CSV attached, and always "Powered by Nazad".
+/// </summary>
 public static class ReportEmail
 {
     private static string E(string? s) => WebUtility.HtmlEncode(s ?? "");
 
+    /// <summary>The headline figures of a report: its record count, then every total that adds up (money, counts,
+    /// averages worked out from the records). Shared by the email and the screen.</summary>
+    public static List<(string Label, string Value, string? Sub)> Tiles(ReportOutput o, int max = 12)
+    {
+        var r = o.Result;
+        var tiles = new List<(string, string, string?)> { ("Records", r.RowCount.ToString("#,0", CultureInfo.InvariantCulture), o.Header.Filters) };
+        if (r.Totals is not null && r.RowCount > 0)
+            for (var i = 0; i < r.Columns.Count && tiles.Count < max; i++)
+            {
+                var c = r.Columns[i];
+                if (c.Type is not ("money" or "number") || r.Totals[i] is null) continue;
+                var v = ReportFiles.Cell(r.Totals[i], c.Type);
+                tiles.Add((c.Label, c.Type == "money" ? "SAR " + v : v, null));
+            }
+        return tiles;
+    }
+
     public static (string Subject, string Html) Build(ReportOutput o, string fileName, bool logo, string? scheduleName)
     {
         var h = o.Header;
-        var r = o.Result;
-        var summary = new List<(string Label, string Value)> { ("Records · السجلات", r.RowCount.ToString("#,0", CultureInfo.InvariantCulture)) };
-        if (r.Totals is not null)
-            for (var i = 0; i < r.Columns.Count && summary.Count < 6; i++)
-                if (r.Columns[i].Type is "money" or "number" && r.Totals[i] is not null)
-                    summary.Add((r.Columns[i].Label + (r.Columns[i].Type == "money" ? " (SAR)" : ""), ReportFiles.Cell(r.Totals[i], r.Columns[i].Type)));
-        var rows = string.Concat(summary.Select(s =>
-            "<tr><td style=\"padding:7px 10px;border-bottom:1px solid #e5e7eb;color:#6b7280;font-size:13px\">" + E(s.Label) + "</td>"
-            + "<td style=\"padding:7px 10px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:600;font-size:14px\">" + E(s.Value) + "</td></tr>"));
-        var middle =
-            (logo ? "<div style=\"text-align:center;margin:4px 0 12px\"><img src=\"cid:logo\" alt=\"\" style=\"max-height:64px;max-width:180px\"></div>" : "")
-            + "<div style=\"text-align:center;font-size:18px;font-weight:700;margin-bottom:4px\">" + E(h.Title) + "</div>"
-            + "<div style=\"text-align:center;font-size:13px;color:#6b7280;margin-bottom:12px\">" + E(h.Branch) + " · " + E(h.Period) + "</div>"
-            + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border:1px solid #e5e7eb;border-radius:8px\">" + rows + "</table>"
-            + "<div style=\"font-size:12px;color:#6b7280;margin-top:10px;text-align:center\">"
-            + E($"Generated {h.GeneratedLocal:yyyy-MM-dd HH:mm} · أُعدّ في {h.GeneratedLocal:yyyy-MM-dd HH:mm}") + "</div>";
+        static string Tile((string Label, string Value, string? Sub) t) =>
+            "<td style=\"padding:10px 12px;border:1px solid #e5e7eb;border-radius:8px;vertical-align:top;width:25%\">"
+            + "<div style=\"font-size:11px;color:#6b7280;text-transform:uppercase\">" + E(t.Label) + "</div>"
+            + "<div style=\"font-size:20px;font-weight:700;color:#111827;margin-top:2px\">" + E(t.Value) + "</div>"
+            + (t.Sub is null ? "" : "<div style=\"font-size:11.5px;color:#6b7280\">" + E(t.Sub) + "</div>") + "</td>";
+        var tiles = Tiles(o);
+        var grid = new StringBuilder("<table width=\"100%\" cellpadding=\"0\" cellspacing=\"6\">");
+        for (var i = 0; i < tiles.Count; i += 4)
+        {
+            grid.Append("<tr>").Append(string.Concat(tiles.Skip(i).Take(4).Select(Tile)));
+            for (var pad = tiles.Skip(i).Take(4).Count(); pad < 4; pad++) grid.Append("<td style=\"width:25%\"></td>");
+            grid.Append("</tr>");
+        }
+        grid.Append("</table>");
         var file = E(fileName);
-        var html = EmailTemplates.Frame(h.Business, E(h.Title), E(h.Title),
-            $"مرفق تقرير <b>{E(h.Title)}</b> للفترة {E(h.Period)} في الملف <b>{file}</b>." + (scheduleName is null ? "" : $"<br>الجدولة: {E(scheduleName)}"),
-            $"Attached is the <b>{E(h.Title)}</b> report for {E(h.Period)} in <b>{file}</b>." + (scheduleName is null ? "" : $"<br>Schedule: {E(scheduleName)}"),
-            middle);
-        return ($"{h.Title} · {h.Period} · {h.Business}", html);
+        var sb = new StringBuilder();
+        sb.Append("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"></head>")
+          .Append("<body style=\"margin:0;background:#f3f4f6;font-family:Segoe UI,Tahoma,Arial,sans-serif;color:#111827\">")
+          .Append("<div style=\"display:none;max-height:0;overflow:hidden;opacity:0\">").Append(E($"{h.Title} · {h.Period}")).Append("</div>")
+          .Append("<table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr><td align=\"center\" style=\"padding:20px 10px\">")
+          .Append("<table width=\"720\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:720px;background:#fff;border-radius:12px;overflow:hidden\">")
+          .Append("<tr><td style=\"background:#1e3a8a;color:#fff;padding:18px 22px\">")
+          .Append(logo ? "<img src=\"cid:logo\" alt=\"\" style=\"float:right;max-height:44px;max-width:120px;background:#fff;border-radius:6px;padding:3px\">" : "")
+          .Append("<div style=\"font-size:12px;opacity:.8\">").Append(E(h.Business)).Append(" · report</div>")
+          .Append("<div style=\"font-size:20px;font-weight:700\">").Append(E(h.Title)).Append("</div>")
+          .Append("<div style=\"font-size:12.5px;opacity:.85\">").Append(E(h.Branch)).Append(" · ").Append(E(h.Period)).Append(" · ").Append(E(h.Zone)).Append("</div></td></tr>")
+          .Append("<tr><td style=\"padding:16px 18px\">").Append(grid)
+          .Append("<div style=\"font-size:13px;margin:12px 4px 2px\">Attached: <b>").Append(file).Append("</b>")
+          .Append(scheduleName is null ? "" : " · Schedule: " + E(scheduleName)).Append("</div>")
+          .Append("<div dir=\"rtl\" style=\"font-size:13px;margin:2px 4px;text-align:right\">مرفق تقرير <b>").Append(E(h.Title)).Append("</b> للفترة ").Append(E(h.Period))
+          .Append(" في الملف <b>").Append(file).Append("</b>").Append(scheduleName is null ? "" : " · الجدولة: " + E(scheduleName)).Append("</div>")
+          .Append("<div style=\"font-size:11px;color:#9ca3af;margin:12px 4px 0\">Generated ").Append(E($"{h.GeneratedLocal:yyyy-MM-dd HH:mm}")).Append(" ").Append(E(h.Zone))
+          .Append(h.RunId is { } id ? " · run #" + id.ToString(CultureInfo.InvariantCulture) : "").Append("</div>")
+          .Append("</td></tr>")
+          .Append("<tr><td style=\"background:#f9fafb;padding:14px 22px;font-size:12px;color:#6b7280;text-align:center\">").Append(E(h.Business))
+          .Append("<br><a href=\"https://nazadapp.com\" style=\"color:#6b7280;text-decoration:none\">Powered by <b>Nazad</b> · مقدم من نزاد</a></td></tr>")
+          .Append("</table></td></tr></table></body></html>");
+        return ($"{h.Title} · {h.Period} · {h.Business}", sb.ToString());
     }
 }
