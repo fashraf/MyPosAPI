@@ -125,9 +125,22 @@ public static class CatalogEndpoints
         var setStock = body["setStock"] is JsonValue ss && ss.TryGetValue<bool>(out var flag) && flag;
         body.Remove("setStock");
         var now = DateTime.UtcNow;
+        string? clash = null;
         await db.InTransactionAsync(async (conn, tx) =>
         {
             var q = db.Query(conn);
+            /* NQA-22: a SKU or barcode names one item. A new or changed code that another item already uses is refused,
+               so a scan can never add the wrong one. Old duplicates are left alone until someone edits the code. */
+            foreach (var col in new[] { "sku", "barcode" })
+            {
+                var code = TenantSeeder.S(body, col)?.Trim();
+                if (string.IsNullOrEmpty(code)) continue;
+                var before = id > 0 ? await q.Query("core.catalog_item").Where("item_id", id).Select(col).FirstOrDefaultAsync<string?>(tx) : null;
+                if (string.Equals(before?.Trim(), code, StringComparison.OrdinalIgnoreCase)) continue;
+                var other = q.Query("core.catalog_item").WhereRaw($"lower({col}) = lower(?)", code);
+                if (id > 0) other = other.WhereNot("item_id", id);
+                if (await other.ExistsAsync(tx)) { clash = col; return 0; }
+            }
             if (id <= 0) id = await numbers.NextAsync(conn, tx, "catalog_item");
             body["id"] = id.ToString();
             var row = CatalogRow.From(body, now);
@@ -141,6 +154,10 @@ public static class CatalogEndpoints
             else await q.Query("core.catalog_item").InsertAsync(row, tx);
             return 0;
         }, ct);
+        if (clash is not null)
+            return Results.Json(ApiError.Create(clash == "sku" ? "duplicate_sku" : "duplicate_barcode",
+                clash == "sku" ? "Another item already uses this SKU. Give each item its own code." : "Another item already uses this barcode.",
+                clash == "sku" ? "صنف آخر يستخدم هذا الرمز. اجعل لكل صنف رمزًا خاصًا." : "صنف آخر يستخدم هذا الباركود."), statusCode: 409);
         /* NQA-16: the audit names the record that was created. */
         if (http is not null) http.Items["AuditEntityId"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return await GetAsync(id, db, ct);
