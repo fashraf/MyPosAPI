@@ -86,6 +86,9 @@ public static class CatalogEndpoints
         string? why = null;
         if (await q.Query("sales.sale_line").Where("item_id", itemId).ExistsAsync(cancellationToken: ct))
             why = "sold";
+        /* R3-05: a part sold inside a bundle is on invoices too (in the line's components), not only as a line of its own. */
+        else if (await q.Query("sales.sale_line").WhereLike("details_json", $"%\"itemId\":\"{key}\"%").ExistsAsync(cancellationToken: ct))
+            why = "sold";
         else if (await q.Query("core.stock_movement").Where("item_id", itemId).ExistsAsync(cancellationToken: ct))
             why = "stock";
         else if (await q.Query("core.catalog_item").Where("is_combo", true).WhereNot("item_id", itemId)

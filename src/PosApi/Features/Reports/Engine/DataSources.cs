@@ -538,8 +538,9 @@ public static class DataSources
     public static readonly DataSource Branches = new("branches", "Branch performance", "أداء الفروع", "branches.view", true,
     [
         T("branch", "Branch", "الفرع"), T("code", "Code", "الرمز"), B("active", "Active", "نشط"), N("orders", "Orders", "الطلبات"), M("sales", "Sales", "المبيعات"),
-        RM("avg_ticket", "Average order", "متوسط الطلب", "sales", "orders"), M("discounts", "Discounts", "الخصومات"), M("tax", "VAT", "الضريبة"), N("voids", "Voided orders", "الطلبات الملغاة"),
-        M("refunds", "Refunds", "المرتجعات"), M("net", "Net after refunds", "الصافي بعد المرتجعات"),
+        RM("avg_ticket", "Average order", "متوسط الطلب", "sales", "orders"), M("discounts", "Discounts", "الخصومات"), M("tax", "VAT", "الضريبة"), N("voids", "Cancelled orders (not in sales)", "الطلبات الملغاة (خارج المبيعات)"),
+        /* R3-04: cancellations are already out of sales; this column is item returns only (both are in the Refunds report). */
+        M("refunds", "Item returns (excl. cancellations)", "مرتجعات الأصناف (دون الإلغاءات)"), M("net", "Net after item returns", "الصافي بعد مرتجعات الأصناف"),
     ], async c =>
     {
         var list = (await c.Scope(c.Q.Query("core.branch")).GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>().ToList();
