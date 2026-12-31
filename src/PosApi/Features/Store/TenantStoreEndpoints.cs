@@ -30,27 +30,34 @@ public static partial class TenantStoreEndpoints
         var g = app.MapGroup("/api/store").WithTags("Store").RequireAuthorization().RequireRateLimiting("standard");
 
         /* Revisions only: a cheap call devices make every few seconds to see what changed. */
-        g.MapGet("/revisions", async (IDb db, CancellationToken ct) =>
+        g.MapGet("/revisions", async (IDb db, ICurrentUser user, LivePermissions live, HttpContext http, CancellationToken ct) =>
         {
+            var mine = await Mine(user, live, http, ct);
             await using var conn = await db.OpenAsync(ct);
             var rows = await db.Query(conn).Query("core.tenant_store").Select("slice_name", "revision").GetAsync(cancellationToken: ct);
             return Results.Ok(rows.Cast<IDictionary<string, object?>>()
+                .Where(r => SliceAccess.CanRead((string)r["slice_name"]!, mine))
                 .ToDictionary(r => (string)r["slice_name"]!, r => Convert.ToInt64(r["revision"])));
         });
 
         /* Full copies; ?names=a,b limits the list. */
-        g.MapGet("/slices", async (IDb db, string? names, CancellationToken ct) =>
+        g.MapGet("/slices", async (IDb db, string? names, ICurrentUser user, LivePermissions live, HttpContext http, CancellationToken ct) =>
         {
+            var mine = await Mine(user, live, http, ct);
             await using var conn = await db.OpenAsync(ct);
             var q = db.Query(conn).Query("core.tenant_store");
             var wanted = (names ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (wanted.Length > 0) q = q.WhereIn("slice_name", wanted);
             var rows = await q.GetAsync(cancellationToken: ct);
-            return Results.Ok(rows.Cast<IDictionary<string, object?>>().Select(Shape));
+            /* RBAC-01: money modules are left out for accounts whose job does not touch money. */
+            return Results.Ok(rows.Cast<IDictionary<string, object?>>().Where(r => SliceAccess.CanRead((string)r["slice_name"]!, mine)).Select(Shape));
         });
 
-        g.MapPut("/slices/{name}", async (string name, PutBody body, IDb db, ICurrentUser user, CancellationToken ct) =>
+        g.MapPut("/slices/{name}", async (string name, PutBody body, IDb db, ICurrentUser user, LivePermissions live, HttpContext http, CancellationToken ct) =>
         {
+            var mine = await Mine(user, live, http, ct);
+            var owner = user.RoleId == "rol_owner";
+            SliceAccess.Problem? denied = null;
             if (!NameRule().IsMatch(name) || ServerOwned.Contains(name))
                 return Results.Json(ApiError.Create("bad_slice", "This module cannot be saved here.", "لا يمكن حفظ هذه الوحدة هنا."), statusCode: 422);
             var json = body.Data?.ToJsonString() ?? "null";
@@ -70,6 +77,8 @@ public static partial class TenantStoreEndpoints
                 /* NQA-11/12/13: what changed in this save is checked on the server too. */
                 var before = current?["data_json"] is string cj ? JsonNode.Parse(cj) : null;
                 if (SliceRules.Check(name, body.Data, before) is { } problem) { rejected = problem; return (422, current); }
+                /* RBAC-01: who may change this module, and the ledger's append-only rule. Nothing is written when refused. */
+                if (SliceAccess.CheckWrite(name, body.Data, before, mine, owner) is { } no) { denied = no; return (403, current); }
 
                 var values = new Dictionary<string, object?>
                     { ["revision"] = currentRev + 1, ["data_json"] = json, ["updated_at_utc"] = now, ["updated_by"] = who };
@@ -88,6 +97,8 @@ public static partial class TenantStoreEndpoints
                 return (200, (IDictionary<string, object?>?)values);
             }, ct);
 
+            if (status == 403 && denied is not null)
+                return Results.Json(ApiError.Create(denied.Code, denied.En, denied.Ar), statusCode: denied.Code == "forbidden" ? 403 : 422);
             if (status == 422 && rejected is not null)
                 return Results.Json(ApiError.Create(rejected.Code, rejected.En, rejected.Ar), statusCode: 422);
             return status == 409
@@ -95,6 +106,9 @@ public static partial class TenantStoreEndpoints
                 : Results.Ok(Shape(row!));
         });
     }
+
+    private static async Task<IReadOnlySet<string>> Mine(ICurrentUser user, LivePermissions live, HttpContext http, CancellationToken ct) =>
+        await live.ForAsync(http.RequestServices, user.UserId, ct) ?? (IReadOnlySet<string>)new HashSet<string>(user.Permissions, StringComparer.OrdinalIgnoreCase);
 
     private static object Shape(IDictionary<string, object?> r) => new
     {

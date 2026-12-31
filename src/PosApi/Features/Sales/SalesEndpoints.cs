@@ -36,7 +36,7 @@ public static class SalesEndpoints
     public sealed record StockMove(string ItemId, decimal Quantity);
     public sealed record VoidRequest(string Reason, string? Code, string? VoidedBy, string? ReplacedByInvoice = null);
 
-    private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, HttpContext http, ZatcaService zatca, CancellationToken ct)
+    private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, HttpContext http, ZatcaService zatca, LivePermissions live, SigningKeyProvider signing, CancellationToken ct)
     {
         var sale = body.Sale;
         long? zatcaDocId = null;
@@ -63,6 +63,11 @@ public static class SalesEndpoints
         if (payments.Any(p => TenantSeeder.S(p, "method") == "credit") && PosApi.Tenancy.TenantContext.Current is { } tn
             && !(await PosApi.Features.Billing.Subscriptions.ForAsync(http.RequestServices.GetRequiredService<PosApi.Tenancy.ControlStore>(), tn.Id, ct)).Has("credit_sales"))
             return Results.Json(new { code = "plan_required", feature = "credit_sales", message = "Credit sales are not in your plan. Upgrade to use them.", messageEn = "Credit sales are not in your plan. Upgrade to use them.", messageAr = "البيع الآجل غير متاح في خطتك. قم بالترقية لاستخدامه." }, statusCode: 402);
+
+        /* DIS-01 / POS-01: discounts, approvals and price overrides are decided here, before anything is written.
+           A replayed sale (same idempotency key) was checked when it was first committed. */
+        if (string.IsNullOrWhiteSpace(key) || !await AlreadyCommittedAsync(db, key, ct))
+            if (await SaleGuards.CheckAsync(sale, lines, db, user, live, signing, http, ct) is { } refused) return refused;
 
         var created = false;
         try
@@ -336,6 +341,12 @@ public static class SalesEndpoints
     /// <summary>Item ids are integers; a line with an id that is not a number cannot be sold.</summary>
     private static long ItemKey(string? value) =>
         long.TryParse(value, out var id) ? id : throw new RuleException(422, "unknown_item", "One of the items is not in the catalog.", "أحد الأصناف غير موجود في القائمة.");
+
+    private static async Task<bool> AlreadyCommittedAsync(IDb db, string key, CancellationToken ct)
+    {
+        await using var conn = await db.OpenAsync(ct);
+        return await db.Query(conn).Query("sales.sale").Where("idempotency_key", key).ExistsAsync(cancellationToken: ct);
+    }
 
     private static IResult Error(int status, string code, string en, string ar) =>
         Results.Json(ApiError.Create(code, en, ar), statusCode: status);

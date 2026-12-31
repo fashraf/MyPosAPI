@@ -8,18 +8,26 @@ public sealed class PermissionRequirement : IAuthorizationRequirement
     public PermissionRequirement(string permission) => Permission = permission;
 }
 
-public sealed class PermissionHandler : AuthorizationHandler<PermissionRequirement>
+public sealed class PermissionHandler(LivePermissions live) : AuthorizationHandler<PermissionRequirement>
 {
-    protected override Task HandleRequirementAsync(
+    protected override async Task HandleRequirementAsync(
         AuthorizationHandlerContext context,
         PermissionRequirement requirement)
     {
-        var granted = context.User
-            .FindAll(JwtTokenService.PermissionClaim)
-            .Any(c => string.Equals(c.Value, requirement.Permission, StringComparison.OrdinalIgnoreCase));
-
-        if (granted) context.Succeed(requirement);
-        return Task.CompletedTask;
+        /* RBAC-01: a staff account is checked against its permissions now (role edits, grants, denials and a disabled
+           account apply within seconds), not against the copy in its token. */
+        var userId = context.User.FindFirst("sub")?.Value ?? context.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
+        if (!PosApi.Tenancy.TenantContext.Admin && userId is not null && context.Resource is HttpContext http)
+        {
+            var keys = http.Items[LivePermissions.ItemKey] as HashSet<string> ?? await live.ForAsync(http.RequestServices, userId, http.RequestAborted);
+            if (keys is not null)
+            {
+                if (LivePermissions.Grants(keys, requirement.Permission)) context.Succeed(requirement);
+                return;
+            }
+        }
+        var claims = context.User.FindAll(JwtTokenService.PermissionClaim).Select(c => c.Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (LivePermissions.Grants(claims, requirement.Permission)) context.Succeed(requirement);
     }
 }
 

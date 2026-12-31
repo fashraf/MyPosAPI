@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using PosApi.Auth;
 using PosApi.Common;
 using PosApi.Data;
 using PosApi.Data.Seeding;
@@ -13,13 +14,17 @@ namespace PosApi.Features.Kitchen;
 /// </summary>
 public static class KitchenTicketEndpoints
 {
+    private static readonly object Denied = ApiError.Create("forbidden", "You do not have permission for kitchen orders.", "ليست لديك صلاحية لطلبات المطبخ.");
+
     public static void MapKitchenTicketEndpoints(this IEndpointRouteBuilder app)
     {
         var g = app.MapGroup("/api/kitchen/tickets").WithTags("Kitchen").RequireAuthorization().RequireRateLimiting("standard");
 
         /* Recent tickets (default: the last 2 days), newest first. */
-        g.MapGet("", async (IDb db, int? hours, CancellationToken ct) =>
+        g.MapGet("", async (IDb db, int? hours, ICurrentUser user, CancellationToken ct) =>
         {
+            /* RBAC-01: the kitchen screen or the till (which shows order status) — nobody else. */
+            if (!user.Can("kitchen.view") && !user.Can("pos.view")) return Results.Json(Denied, statusCode: 403);
             await using var conn = await db.OpenAsync(ct);
             var since = DateTime.UtcNow.AddHours(-Math.Clamp(hours ?? 48, 1, 24 * 31));
             var rows = await db.Query(conn).Query("sales.kitchen_ticket").Where("updated_at_utc", ">=", since)
@@ -28,8 +33,10 @@ public static class KitchenTicketEndpoints
         });
 
         /* Create or update one ticket with the whole ticket the device holds. */
-        g.MapPut("/{invoiceNo:long}", async (long invoiceNo, JsonObject body, IDb db, INumberSeries numbers, HttpContext http, CancellationToken ct) =>
+        g.MapPut("/{invoiceNo:long}", async (long invoiceNo, JsonObject body, IDb db, INumberSeries numbers, HttpContext http, ICurrentUser user, CancellationToken ct) =>
         {
+            /* RBAC-01: the till sends a new order to the kitchen; the kitchen moves it along. Anyone else is refused. */
+            if (!user.Can("kitchen.update") && !user.Can("pos.create_sale")) return Results.Json(Denied, statusCode: 403);
             var status = TenantSeeder.S(body, "status") ?? "open";
             var justCompleted = false;
             if (status.Length > 20)

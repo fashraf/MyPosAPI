@@ -235,6 +235,8 @@ public static class RestaurantSessionEndpoints
             var expected = (long)cash["expectedH"]!;
             var diff = body.ActualClosingH - expected;
             if (diff != 0 && string.IsNullOrWhiteSpace(body.DiscrepancyReason)) return ("reason", expected, diff);
+            /* RBAC-01: closing with a cash difference is signing it off — that is "Approve differences", not "Close the day". */
+            if (diff != 0 && !user.Can("restaurant.session.approve_discrepancy")) return "approve";
 
             var details = CatalogEndpoints.Parse(s["details_json"]) ?? new JsonObject();
             if (body.Summary is not null) details["summary"] = body.Summary.DeepClone();
@@ -256,6 +258,8 @@ public static class RestaurantSessionEndpoints
         {
             null => NotFound(),
             "closed" => Error(409, "session_closed", "This day is already closed.", "تم إغلاق هذا اليوم بالفعل."),
+            "approve" => Error(403, "difference_needs_approval", "The counted cash does not match. A manager who may approve differences has to close the day.",
+                "النقد المعدود لا يطابق. يجب أن يغلق اليوم مدير يملك صلاحية الموافقة على الفروقات."),
             ValueTuple<string, long, long> r => Results.Json(new
             {
                 code = "reason_required", expectedH = r.Item2, differenceH = r.Item3,

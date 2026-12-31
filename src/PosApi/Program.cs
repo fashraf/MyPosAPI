@@ -270,6 +270,8 @@ try
     builder.Services.AddScoped<ILanguageContext, LanguageContext>();
 
     builder.Services.AddSingleton<IAuthorizationPolicyProvider, PermissionPolicyProvider>();
+    builder.Services.AddSingleton<LivePermissions>();
+    builder.Services.AddSingleton<SignInThrottle>();
     builder.Services.AddSingleton<IAuthorizationHandler, PermissionHandler>();
 
     /*
@@ -570,6 +572,7 @@ try
     app.UseRateLimiter();
     app.UseAuthentication();
     app.UseMiddleware<PosApi.Tenancy.TenantTokenGuardMiddleware>();
+    app.UseMiddleware<LivePermissionsMiddleware>();
     app.UseAuthorization();
     app.UseMiddleware<PosApi.Features.Billing.PlanGateMiddleware>();   // plan, expiry and sales-cap checks on writes
 
@@ -615,6 +618,8 @@ try
     app.MapUserEndpoints();
     app.MapAdminWriteEndpoints();
     app.MapAccessEndpoints();
+    PosApi.Features.Access.RoleEndpoints.MapRoleEndpoints(app);
+    PosApi.Features.Sales.SaleGuards.MapApprovalEndpoints(app);
     app.MapBranchEndpoints();
     app.MapCashEndpoints();
     app.MapRestaurantSessionEndpoints();
