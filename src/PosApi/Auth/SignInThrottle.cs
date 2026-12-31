@@ -74,8 +74,40 @@ public sealed class SignInThrottle
         }
         var result = await next(ctx);
         var status = result is IStatusCodeHttpResult s ? s.StatusCode ?? 200 : 200;
-        if (status is 401 or 404 or 423) throttle.Failed(address, account);
+        if (status is 401 or 404 or 423) throttle.FailedAccount(account);   // the address is counted by the middleware
         else if (status is >= 200 and < 300) throttle.Succeeded(account);
         return result;
+    }
+
+    public void FailedAccount(string? account)
+    {
+        if (account is not null) Add($"ac:{TenantContext.Key}:{account}");
+    }
+
+    private static readonly string[] Paths = ["/api/auth/login", "/api/auth/verify", "/api/auth/passkey", "/api/auth/forgot-password", "/api/auth/reset-password"];
+
+    /// <summary>
+    /// Per-address part, as middleware ahead of tenant resolution: an unknown business or account is refused (404) before
+    /// any endpoint runs, and those tries must count too (SEC-MOD-05 on production used unknown accounts).
+    /// </summary>
+    public static async Task Middleware(HttpContext http, Func<Task> next)
+    {
+        if (!HttpMethods.IsPost(http.Request.Method) || !Paths.Any(p => http.Request.Path.Equals(p, StringComparison.OrdinalIgnoreCase)))
+        {
+            await next();
+            return;
+        }
+        var throttle = http.RequestServices.GetRequiredService<SignInThrottle>();
+        var address = ClientAddress(http);
+        if (throttle.Blocked(address, null) is { } wait)
+        {
+            http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+            http.Response.Headers.RetryAfter = ((int)wait.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            await http.Response.WriteAsJsonAsync(ApiError.Create("too_many_attempts", "Too many sign-in attempts. Wait a few minutes and try again.",
+                "محاولات دخول كثيرة. انتظر بضع دقائق ثم حاول مرة أخرى."));
+            return;
+        }
+        await next();
+        if (http.Response.StatusCode is 401 or 404 or 423) throttle.Add($"ip:{address}");
     }
 }
