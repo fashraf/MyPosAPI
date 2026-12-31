@@ -186,6 +186,9 @@ public static class CatalogEndpoints
     private static async Task<IResult> SaveCategoryAsync(long? categoryIdIn, JsonObject body, IDb db, INumberSeries numbers, CancellationToken ct)
     {
         long categoryId = categoryIdIn ?? (long.TryParse(TenantSeeder.S(body, "id"), out var given) ? given : 0);
+        /* A category without a name in either language is a blank row on every menu: refused (found by the RBAC matrix). */
+        if (string.IsNullOrWhiteSpace(TenantSeeder.S(body, "nameAr")) && string.IsNullOrWhiteSpace(TenantSeeder.S(body, "nameEn")))
+            return Results.Json(ApiError.Create("name_required", "Give the category a name.", "أدخل اسم الفئة."), statusCode: 422);
         var now = DateTime.UtcNow;
         var row = new Dictionary<string, object?>
         {

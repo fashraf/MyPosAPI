@@ -26,7 +26,7 @@ public static class PrinterEndpoints
         var g = app.MapGroup("/api").WithTags("Printers").RequireAuthorization().RequireRateLimiting("standard");
         g.MapGet("/printers", ListAsync);
         g.MapPut("/printers", SaveAsync).RequireAuthorization(PermissionPolicy.For("settings.edit"));
-        g.MapPost("/print-jobs", EnqueueAsync).RequireAuthorization(PermissionPolicy.For("pos.view"));
+        g.MapPost("/print-jobs", EnqueueAsync).RequireAuthorization(PermissionPolicy.Any("pos.view", "sales.reprint"));
         g.MapGet("/print-jobs", JobsAsync).RequireAuthorization(PermissionPolicy.For("settings.view"));
 
         var cloud = app.MapGroup("/cloudprnt").WithTags("CloudPRNT").AllowAnonymous().RequireRateLimiting("standard");
@@ -80,6 +80,8 @@ public static class PrinterEndpoints
     private static async Task<IResult> EnqueueAsync(PrintJobRequest r, ISqlConnectionFactory db, ICurrentUser me, CancellationToken ct)
     {
         byte[] payload;
+        if (string.IsNullOrEmpty(r?.PayloadBase64) || string.IsNullOrWhiteSpace(r.PrinterId))
+            return Results.Json(ApiError.Create("bad_payload", "Choose a printer and send the print data.", "اختر الطابعة وأرسل بيانات الطباعة."), statusCode: 422);
         try { payload = Convert.FromBase64String(r.PayloadBase64); }
         catch (FormatException) { return Results.Json(ApiError.Create("bad_payload", "The print data is not valid.", "بيانات الطباعة غير صالحة."), statusCode: 422); }
         if (payload.Length > 512 * 1024)

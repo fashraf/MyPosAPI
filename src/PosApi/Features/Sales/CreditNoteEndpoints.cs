@@ -46,7 +46,9 @@ public static class CreditNoteEndpoints
         PosApi.Features.Zatca.ZatcaService zatca, CancellationToken ct)
     {
         long? zatcaDocId = null;
-        var note = body.Note;
+        var note = body?.Note;
+        if (body is null || note is null)
+            return Error(422, "nothing_to_return", "Choose at least one item to return.", "اختر صنفًا واحدًا على الأقل للإرجاع.");
         var refund = TenantSeeder.S(note, "refundMethod") ?? "cash";
         var reason = TenantSeeder.S(note, "reason") ?? "other";
         if (note["lines"] is not JsonArray lines || lines.Count == 0)

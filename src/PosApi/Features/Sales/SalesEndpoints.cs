@@ -242,6 +242,8 @@ public static class SalesEndpoints
         {
             var x = db.Query(conn).Query("sales.sale");
             if (long.TryParse(branchId, out var branch)) x.Where("branch_id", branch);
+            /* RBAC-01: someone limited to some branches sees only their sales, whatever branch the request names. */
+            if (user.BranchIds.Count > 0) x.WhereIn("branch_id", user.BranchIds.Select(b => long.TryParse(b, out var v) ? v : -1).ToArray());
             if (long.TryParse(sessionId, out var session)) x.Where("session_id", session);
             if (from is { } f) x.Where("sold_at_utc", ">=", f.ToDateTime(TimeOnly.MinValue).AddHours(-3));
             if (to is { } t) x.Where("sold_at_utc", "<", t.AddDays(1).ToDateTime(TimeOnly.MinValue).AddHours(-3));
@@ -252,18 +254,33 @@ public static class SalesEndpoints
         var rows = await Base().OrderByDesc("sold_at_utc").Offset(paging.Offset).Limit(paging.PageSize).GetAsync(cancellationToken: ct);
         return Results.Ok(new PagedResult<JsonObject>
         {
-            Items = rows.Select(RestaurantSessionEndpoints.Row).Select(SaleDoc).ToList(),
+            Items = rows.Select(RestaurantSessionEndpoints.Row).Select(SaleDoc).Select(d => Visible(d, user)).ToList(),
             Page = paging.Page, PageSize = paging.PageSize, TotalCount = total,
         });
     }
 
-    private static async Task<IResult> GetAsync(long saleId, IDb db, CancellationToken ct)
+    private static async Task<IResult> GetAsync(long saleId, IDb db, ICurrentUser user, CancellationToken ct)
     {
         await using var conn = await db.OpenAsync(ct);
         object? row = await db.Query(conn).Query("sales.sale").Where("sale_id", saleId).FirstOrDefaultAsync(cancellationToken: ct);
-        return row is null
-            ? Error(404, "not_found", "That sale was not found.", "لم يتم العثور على الفاتورة.")
-            : Results.Ok(SaleDoc(RestaurantSessionEndpoints.Row(row)));
+        if (row is null) return Error(404, "not_found", "That sale was not found.", "لم يتم العثور على الفاتورة.");
+        var r = RestaurantSessionEndpoints.Row(row);
+        if (!user.CanSeeBranch(Convert.ToString(r["branch_id"], System.Globalization.CultureInfo.InvariantCulture)))
+            return Error(404, "not_found", "That sale was not found.", "لم يتم العثور على الفاتورة.");
+        return Results.Ok(Visible(SaleDoc(r), user));
+    }
+
+    /// <summary>Grants that need the whole sale (its lines and payments), not only its row in the list.</summary>
+    private static readonly string[] DetailGrants = ["sales.view_details", "pos.return_sale", "sales.return", "sales.void", "pos.void_sale", "sales.reprint"];
+
+    /// <summary>RBAC-01 (Sales › View details): without it, a sale is its number, time, branch, cashier, status and totals.</summary>
+    internal static JsonObject Visible(JsonObject doc, ICurrentUser user)
+    {
+        if (DetailGrants.Any(user.Can)) return doc;
+        foreach (var k in new[] { "lines", "payments", "customerId", "customerName", "customerPhone", "customer", "tax", "zatca", "notes", "commissionLines" })
+            doc.Remove(k);
+        doc["detailsHidden"] = true;
+        return doc;
     }
 
     /// <summary>Cancel a sale: it stays on record (an issued invoice is never deleted) and its stock goes back.</summary>

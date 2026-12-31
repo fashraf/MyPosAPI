@@ -22,12 +22,12 @@ public sealed class PermissionHandler(LivePermissions live) : AuthorizationHandl
             var keys = http.Items[LivePermissions.ItemKey] as HashSet<string> ?? await live.ForAsync(http.RequestServices, userId, http.RequestAborted);
             if (keys is not null)
             {
-                if (LivePermissions.Grants(keys, requirement.Permission)) context.Succeed(requirement);
+                if (requirement.Permission.Split('|').Any(k => LivePermissions.Grants(keys, k))) context.Succeed(requirement);
                 return;
             }
         }
         var claims = context.User.FindAll(JwtTokenService.PermissionClaim).Select(c => c.Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (LivePermissions.Grants(claims, requirement.Permission)) context.Succeed(requirement);
+        if (requirement.Permission.Split('|').Any(k => LivePermissions.Grants(claims, k))) context.Succeed(requirement);
     }
 }
 
@@ -68,4 +68,6 @@ public sealed class PermissionPolicyProvider : IAuthorizationPolicyProvider
 public static class PermissionPolicy
 {
     public static string For(string permission) => $"perm:{permission}";
+    /// <summary>Any one of these grants lets the request through (two screens doing the same server action).</summary>
+    public static string Any(params string[] permissions) => $"perm:{string.Join('|', permissions)}";
 }

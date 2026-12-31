@@ -79,7 +79,10 @@ public static class RoleEndpoints
 
         var catalog = (await q.Query("core.permission").Select("permission_key", "sensitivity").GetAsync(tx, cancellationToken: ct))
             .Cast<IDictionary<string, object?>>().ToDictionary(p => (string)p["permission_key"]!, p => (string?)p["sensitivity"], StringComparer.OrdinalIgnoreCase);
-        var wanted = (body.Permissions ?? []).Select(p => p.Trim()).Where(p => p.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        /* RBAC-01: a hidden server-side name is saved as the visible permission it stands for, so the editor shows it. */
+        var wanted = (body.Permissions ?? []).Select(p => p.Trim()).Where(p => p.Length > 0)
+            .Select(p => p.ToLowerInvariant() switch { "sales.refund" => "sales.return", "kitchen.update" => "kitchen.bump", "inventory.restock" => "inventory.purchase_entry", _ => p })
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var unknown = wanted.Where(p => !catalog.ContainsKey(p)).ToList();
         if (unknown.Count > 0) return Problem(400, "unknown_permission", $"Unknown permission: {string.Join(", ", unknown)}.", $"صلاحية غير معروفة: {string.Join("، ", unknown)}.");
         if (wanted.Count == 0) return Problem(400, "no_permissions", "Give the role at least one permission, or nobody can use it.", "امنح الدور صلاحية واحدة على الأقل.");

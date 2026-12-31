@@ -38,10 +38,10 @@ public static class RestaurantSessionEndpoints
         g.MapGet("/state", StateAsync).RequireAuthorization(PermissionPolicy.For(View));
         g.MapGet("/status", StatusAsync).RequireAuthorization(PermissionPolicy.For(View));
         g.MapGet("/current", CurrentAsync).RequireAuthorization(PermissionPolicy.For(View));
-        g.MapGet("/history", HistoryAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.view_history"));
+        g.MapGet("/history", HistoryAsync).RequireAuthorization(PermissionPolicy.Any("restaurant.session.view_history", "restaurant.session.view_reports"));
         g.MapGet("/{id:long}", GetAsync).RequireAuthorization(PermissionPolicy.For(View));
         g.MapGet("/{id:long}/cash-movements", MovementsAsync).RequireAuthorization(PermissionPolicy.For("restaurant.cash_movement.view"));
-        g.MapGet("/{id:long}/audit-log", AuditAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.view_history"));
+        g.MapGet("/{id:long}/audit-log", AuditAsync).RequireAuthorization(PermissionPolicy.Any("restaurant.session.view_history", "restaurant.session.view_reports"));
         g.MapGet("/{id:long}/closing-preview", PreviewAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.reconcile"));
         g.MapPost("/open", OpenAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.open"));
         g.MapPost("/{id:long}/cash-movements", AddMovementAsync).RequireAuthorization(PermissionPolicy.For("restaurant.cash_movement.create"));

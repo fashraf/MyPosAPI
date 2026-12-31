@@ -784,7 +784,7 @@ public static class AuthEndpoints
 
         return Results.Ok(new UserSummary(
             user.UserId, user.Username, user.NameAr, user.NameEn, user.RoleId,
-            current.Permissions.ToList(), current.BranchIds.ToList()));
+            current.Permissions.Where(k => !k.Contains(':') && !k.StartsWith('#')).ToList(), current.BranchIds.ToList()));
     }
 
     /// <summary>
