@@ -162,6 +162,9 @@ public static class SalesEndpoints
                 }
                 if (stamp is null) document.Remove("zatca");
                 else document["zatca"] = ZatcaService.StampJson(stamp);
+                /* K-04: loyalty points are worked out here, once, with the sale (a replay is the same sale: never twice). */
+                var points = await LoyaltyEndpoints.PointsForAsync(q, tx, sale, total, ct);
+                if (points > 0) document["loyaltyPoints"] = points; else document.Remove("loyaltyPoints");
 
                 await q.Query("sales.sale").InsertAsync(new Dictionary<string, object?>
                 {

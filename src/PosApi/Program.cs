@@ -582,6 +582,7 @@ try
     PosApi.Features.Store.TenantStoreEndpoints.MapTenantStoreEndpoints(app);
     PosApi.Features.Orders.OrderTimelineEndpoints.MapOrderTimelineEndpoints(app);
     PosApi.Features.Sales.CreditNoteEndpoints.MapCreditNoteEndpoints(app);
+    PosApi.Features.Sales.LoyaltyEndpoints.MapLoyaltyEndpoints(app);
     PosApi.Features.Zatca.ZatcaEndpoints.MapZatcaEndpoints(app);
     PosApi.Features.SuperAdmin.SuperAdminEndpoints.MapSuperAdminEndpoints(app);
     PosApi.Features.Access.BusinessEndpoints.MapBusinessEndpoints(app);
