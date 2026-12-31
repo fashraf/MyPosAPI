@@ -270,6 +270,8 @@ try
     builder.Services.AddScoped<ILanguageContext, LanguageContext>();
 
     builder.Services.AddSingleton<IAuthorizationPolicyProvider, PermissionPolicyProvider>();
+    builder.Services.AddSingleton<LivePermissions>();
+    builder.Services.AddSingleton<SignInThrottle>();
     builder.Services.AddSingleton<IAuthorizationHandler, PermissionHandler>();
 
     /*
@@ -324,6 +326,8 @@ try
     });
 
     var authPermitLimit = Math.Max(1, builder.Configuration.GetValue("RateLimiting:AuthPermitLimit", 10));
+    /* 300 requests a minute per person; a load or QA run may raise it (RateLimiting:StandardPermitLimit). */
+    var standardPermitLimit = Math.Max(1, builder.Configuration.GetValue("RateLimiting:StandardPermitLimit", 300));
     builder.Services.AddRateLimiter(options =>
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -347,7 +351,7 @@ try
                               ?? "unknown",
                 factory: _ => new FixedWindowRateLimiterOptions
                 {
-                    PermitLimit = 300,
+                    PermitLimit = standardPermitLimit,
                     Window = TimeSpan.FromMinutes(1),
                     QueueLimit = 0
                 }));
@@ -484,6 +488,21 @@ try
             return;
         }
 
+        /* RBAC-01 matrix finding: a few old routes were written for SQL Server only (T-SQL through Dapper). The app does not
+           call them on a Postgres server (their data moved to the synced store), but a direct call answered 500. Say plainly
+           that the route is not available here instead of reporting a crash. */
+        if (feature?.Error is PosApi.Data.LegacyRouteUnavailableException
+            || (feature?.Error is Npgsql.PostgresException { SqlState: "42601" or "42P01" or "42883" or "42704" } pg
+                && pg.StackTrace?.Contains("Dapper", StringComparison.Ordinal) == true))
+        {
+            logger.LogWarning("Legacy SQL Server route called on Postgres: {Path}", context.Request.Path);
+            context.Response.StatusCode = StatusCodes.Status501NotImplemented;
+            await context.Response.WriteAsJsonAsync(ApiError.Create("not_available",
+                "This older endpoint is not available on this server; the app uses the synced store for it.",
+                "هذه الواجهة القديمة غير متاحة على هذا الخادم."));
+            return;
+        }
+
         logger.LogError(feature?.Error, "Unhandled exception on {Path}", context.Request.Path);
         /* Ayn's Errors page: one row per distinct error, with how often it happened. */
         context.RequestServices.GetService<PosApi.Observability.ErrorLog>()?.Report(new PosApi.Observability.ErrorReport(
@@ -570,6 +589,7 @@ try
     app.UseRateLimiter();
     app.UseAuthentication();
     app.UseMiddleware<PosApi.Tenancy.TenantTokenGuardMiddleware>();
+    app.UseMiddleware<LivePermissionsMiddleware>();
     app.UseAuthorization();
     app.UseMiddleware<PosApi.Features.Billing.PlanGateMiddleware>();   // plan, expiry and sales-cap checks on writes
 
@@ -615,6 +635,8 @@ try
     app.MapUserEndpoints();
     app.MapAdminWriteEndpoints();
     app.MapAccessEndpoints();
+    PosApi.Features.Access.RoleEndpoints.MapRoleEndpoints(app);
+    PosApi.Features.Sales.SaleGuards.MapApprovalEndpoints(app);
     app.MapBranchEndpoints();
     app.MapCashEndpoints();
     app.MapRestaurantSessionEndpoints();

@@ -36,7 +36,7 @@ public static class SalesEndpoints
     public sealed record StockMove(string ItemId, decimal Quantity);
     public sealed record VoidRequest(string Reason, string? Code, string? VoidedBy, string? ReplacedByInvoice = null);
 
-    private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, HttpContext http, ZatcaService zatca, CancellationToken ct)
+    private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, HttpContext http, ZatcaService zatca, LivePermissions live, SigningKeyProvider signing, CancellationToken ct)
     {
         var sale = body.Sale;
         long? zatcaDocId = null;
@@ -63,6 +63,11 @@ public static class SalesEndpoints
         if (payments.Any(p => TenantSeeder.S(p, "method") == "credit") && PosApi.Tenancy.TenantContext.Current is { } tn
             && !(await PosApi.Features.Billing.Subscriptions.ForAsync(http.RequestServices.GetRequiredService<PosApi.Tenancy.ControlStore>(), tn.Id, ct)).Has("credit_sales"))
             return Results.Json(new { code = "plan_required", feature = "credit_sales", message = "Credit sales are not in your plan. Upgrade to use them.", messageEn = "Credit sales are not in your plan. Upgrade to use them.", messageAr = "البيع الآجل غير متاح في خطتك. قم بالترقية لاستخدامه." }, statusCode: 402);
+
+        /* DIS-01 / POS-01: discounts, approvals and price overrides are decided here, before anything is written.
+           A replayed sale (same idempotency key) was checked when it was first committed. */
+        if (string.IsNullOrWhiteSpace(key) || !await AlreadyCommittedAsync(db, key, ct))
+            if (await SaleGuards.CheckAsync(sale, lines, db, user, live, signing, http, ct) is { } refused) return refused;
 
         var created = false;
         try
@@ -237,6 +242,8 @@ public static class SalesEndpoints
         {
             var x = db.Query(conn).Query("sales.sale");
             if (long.TryParse(branchId, out var branch)) x.Where("branch_id", branch);
+            /* RBAC-01: someone limited to some branches sees only their sales, whatever branch the request names. */
+            if (user.BranchIds.Count > 0) x.WhereIn("branch_id", user.BranchIds.Select(b => long.TryParse(b, out var v) ? v : -1).ToArray());
             if (long.TryParse(sessionId, out var session)) x.Where("session_id", session);
             if (from is { } f) x.Where("sold_at_utc", ">=", f.ToDateTime(TimeOnly.MinValue).AddHours(-3));
             if (to is { } t) x.Where("sold_at_utc", "<", t.AddDays(1).ToDateTime(TimeOnly.MinValue).AddHours(-3));
@@ -247,18 +254,33 @@ public static class SalesEndpoints
         var rows = await Base().OrderByDesc("sold_at_utc").Offset(paging.Offset).Limit(paging.PageSize).GetAsync(cancellationToken: ct);
         return Results.Ok(new PagedResult<JsonObject>
         {
-            Items = rows.Select(RestaurantSessionEndpoints.Row).Select(SaleDoc).ToList(),
+            Items = rows.Select(RestaurantSessionEndpoints.Row).Select(SaleDoc).Select(d => Visible(d, user)).ToList(),
             Page = paging.Page, PageSize = paging.PageSize, TotalCount = total,
         });
     }
 
-    private static async Task<IResult> GetAsync(long saleId, IDb db, CancellationToken ct)
+    private static async Task<IResult> GetAsync(long saleId, IDb db, ICurrentUser user, CancellationToken ct)
     {
         await using var conn = await db.OpenAsync(ct);
         object? row = await db.Query(conn).Query("sales.sale").Where("sale_id", saleId).FirstOrDefaultAsync(cancellationToken: ct);
-        return row is null
-            ? Error(404, "not_found", "That sale was not found.", "لم يتم العثور على الفاتورة.")
-            : Results.Ok(SaleDoc(RestaurantSessionEndpoints.Row(row)));
+        if (row is null) return Error(404, "not_found", "That sale was not found.", "لم يتم العثور على الفاتورة.");
+        var r = RestaurantSessionEndpoints.Row(row);
+        if (!user.CanSeeBranch(Convert.ToString(r["branch_id"], System.Globalization.CultureInfo.InvariantCulture)))
+            return Error(404, "not_found", "That sale was not found.", "لم يتم العثور على الفاتورة.");
+        return Results.Ok(Visible(SaleDoc(r), user));
+    }
+
+    /// <summary>Grants that need the whole sale (its lines and payments), not only its row in the list.</summary>
+    private static readonly string[] DetailGrants = ["sales.view_details", "pos.return_sale", "sales.return", "sales.void", "pos.void_sale", "sales.reprint"];
+
+    /// <summary>RBAC-01 (Sales › View details): without it, a sale is its number, time, branch, cashier, status and totals.</summary>
+    internal static JsonObject Visible(JsonObject doc, ICurrentUser user)
+    {
+        if (DetailGrants.Any(user.Can)) return doc;
+        foreach (var k in new[] { "lines", "payments", "customerId", "customerName", "customerPhone", "customer", "tax", "zatca", "notes", "commissionLines" })
+            doc.Remove(k);
+        doc["detailsHidden"] = true;
+        return doc;
     }
 
     /// <summary>Cancel a sale: it stays on record (an issued invoice is never deleted) and its stock goes back.</summary>
@@ -336,6 +358,12 @@ public static class SalesEndpoints
     /// <summary>Item ids are integers; a line with an id that is not a number cannot be sold.</summary>
     private static long ItemKey(string? value) =>
         long.TryParse(value, out var id) ? id : throw new RuleException(422, "unknown_item", "One of the items is not in the catalog.", "أحد الأصناف غير موجود في القائمة.");
+
+    private static async Task<bool> AlreadyCommittedAsync(IDb db, string key, CancellationToken ct)
+    {
+        await using var conn = await db.OpenAsync(ct);
+        return await db.Query(conn).Query("sales.sale").Where("idempotency_key", key).ExistsAsync(cancellationToken: ct);
+    }
 
     private static IResult Error(int status, string code, string en, string ar) =>
         Results.Json(ApiError.Create(code, en, ar), statusCode: status);

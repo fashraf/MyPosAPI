@@ -38,10 +38,10 @@ public static class RestaurantSessionEndpoints
         g.MapGet("/state", StateAsync).RequireAuthorization(PermissionPolicy.For(View));
         g.MapGet("/status", StatusAsync).RequireAuthorization(PermissionPolicy.For(View));
         g.MapGet("/current", CurrentAsync).RequireAuthorization(PermissionPolicy.For(View));
-        g.MapGet("/history", HistoryAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.view_history"));
+        g.MapGet("/history", HistoryAsync).RequireAuthorization(PermissionPolicy.Any("restaurant.session.view_history", "restaurant.session.view_reports"));
         g.MapGet("/{id:long}", GetAsync).RequireAuthorization(PermissionPolicy.For(View));
         g.MapGet("/{id:long}/cash-movements", MovementsAsync).RequireAuthorization(PermissionPolicy.For("restaurant.cash_movement.view"));
-        g.MapGet("/{id:long}/audit-log", AuditAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.view_history"));
+        g.MapGet("/{id:long}/audit-log", AuditAsync).RequireAuthorization(PermissionPolicy.Any("restaurant.session.view_history", "restaurant.session.view_reports"));
         g.MapGet("/{id:long}/closing-preview", PreviewAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.reconcile"));
         g.MapPost("/open", OpenAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.open"));
         g.MapPost("/{id:long}/cash-movements", AddMovementAsync).RequireAuthorization(PermissionPolicy.For("restaurant.cash_movement.create"));
@@ -235,6 +235,8 @@ public static class RestaurantSessionEndpoints
             var expected = (long)cash["expectedH"]!;
             var diff = body.ActualClosingH - expected;
             if (diff != 0 && string.IsNullOrWhiteSpace(body.DiscrepancyReason)) return ("reason", expected, diff);
+            /* RBAC-01: closing with a cash difference is signing it off — that is "Approve differences", not "Close the day". */
+            if (diff != 0 && !user.Can("restaurant.session.approve_discrepancy")) return "approve";
 
             var details = CatalogEndpoints.Parse(s["details_json"]) ?? new JsonObject();
             if (body.Summary is not null) details["summary"] = body.Summary.DeepClone();
@@ -256,6 +258,8 @@ public static class RestaurantSessionEndpoints
         {
             null => NotFound(),
             "closed" => Error(409, "session_closed", "This day is already closed.", "تم إغلاق هذا اليوم بالفعل."),
+            "approve" => Error(403, "difference_needs_approval", "The counted cash does not match. A manager who may approve differences has to close the day.",
+                "النقد المعدود لا يطابق. يجب أن يغلق اليوم مدير يملك صلاحية الموافقة على الفروقات."),
             ValueTuple<string, long, long> r => Results.Json(new
             {
                 code = "reason_required", expectedH = r.Item2, differenceH = r.Item3,

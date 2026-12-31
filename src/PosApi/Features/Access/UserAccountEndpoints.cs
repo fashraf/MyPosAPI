@@ -105,6 +105,22 @@ public static class UserAccountEndpoints
             if (await q.Query("core.app_user").WhereRaw("LOWER(username) = ?", username).When(id is not null, w => w.Where("user_id", "<>", id!.Value)).ExistsAsync(tx))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["username"] = ["Another person already has this username."] });
 
+            /* RBAC-01: no escalation through people either — only an owner may give a role holding permissions the
+               person saving does not hold (and only an owner may make an owner or change their own role). */
+            if (user.RoleId != Owner)
+            {
+                var live = services.GetRequiredService<PosApi.Auth.LivePermissions>();
+                var mine = await live.ForAsync(services, user.UserId, ct) ?? new HashSet<string>(user.Permissions, StringComparer.OrdinalIgnoreCase);
+                var rolePerms = await q.Query("core.role").Where("role_id", body.RoleId).ExistsAsync(tx)
+                    ? (await q.Query("core.role_permission").Where("role_id", body.RoleId).Select("permission_key").GetAsync<string>(tx)).ToList()
+                    : (body.Role?.Permissions ?? []).ToList();
+                var beyond = rolePerms.Where(p => !PosApi.Auth.LivePermissions.Grants(mine, p)).ToList();
+                if (body.RoleId == Owner || beyond.Count > 0)
+                    return Results.Json(new { code = "escalation", messageEn = "You cannot give a role with permissions you do not hold yourself.", messageAr = "لا يمكنك منح دور بصلاحيات لا تملكها." }, statusCode: 403);
+                if (row is not null && Convert.ToString(row["user_id"], System.Globalization.CultureInfo.InvariantCulture) == user.UserId && (string?)row["role_id"] != body.RoleId)
+                    return Results.Json(new { code = "own_role", messageEn = "You cannot change your own role.", messageAr = "لا يمكنك تغيير دورك." }, statusCode: 403);
+            }
+
             /* A role made on the POS Roles page: create it here with its permissions, so the server allows what it allows. */
             if (!await q.Query("core.role").Where("role_id", body.RoleId).ExistsAsync(tx))
             {
@@ -120,6 +136,11 @@ public static class UserAccountEndpoints
                 foreach (var p in (body.Role.Permissions ?? []).Distinct().Where(known.Contains))
                     await q.Query("core.role_permission").InsertAsync(new Dictionary<string, object?> { ["role_id"] = body.RoleId, ["permission_key"] = p }, tx);
             }
+
+            /* RBAC-01: switching someone off (or back on) is the "Disable" permission, not just "Edit". */
+            if (row is not null && !string.Equals((string?)row["status"], status, StringComparison.OrdinalIgnoreCase)
+                && !user.Can("users.disable") && user.RoleId != Owner)
+                return Results.Json(new { code = "forbidden", messageEn = "You may not disable or enable people.", messageAr = "لا يمكنك إيقاف أو تفعيل الموظفين." }, statusCode: 403);
 
             /* Owner is a role like any other (several owners are fine), but never zero active owners. */
             if (row is not null && (string?)row["role_id"] == Owner && (body.RoleId != Owner || status != "active"))
@@ -158,6 +179,7 @@ public static class UserAccountEndpoints
             await q.Query("core.user_branch").Where("user_id", id.Value).DeleteAsync(tx);
             foreach (var b in chosen) await q.Query("core.user_branch").InsertAsync(new { user_id = id.Value, branch_id = b }, tx);
 
+            services.GetRequiredService<PosApi.Auth.LivePermissions>().Invalidate();
             return Results.Ok(new { userId = id.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), created = row is null });
         }, ct);
         return result;

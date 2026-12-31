@@ -71,11 +71,11 @@ public static class AuthEndpoints
            normal per-user limit; under the strict one a reload burst signed people out (429 on /me). */
         group.MapPost("/register", RegisterAsync).RequireRateLimiting("auth");
         group.MapPost("/register/verify", RegisterVerifyAsync).RequireRateLimiting("auth");
-        group.MapPost("/login", RequestOtpAsync).RequireRateLimiting("auth");
-        group.MapPost("/verify", VerifyOtpAsync).RequireRateLimiting("auth");
-        group.MapPost("/passkey", PasskeyAsync).RequireRateLimiting("auth");
-        group.MapPost("/forgot-password", ForgotPasswordAsync).RequireRateLimiting("auth");
-        group.MapPost("/reset-password", ResetPasswordAsync).RequireRateLimiting("auth");
+        group.MapPost("/login", RequestOtpAsync).RequireRateLimiting("auth").AddEndpointFilter(PosApi.Auth.SignInThrottle.Filter);
+        group.MapPost("/verify", VerifyOtpAsync).RequireRateLimiting("auth").AddEndpointFilter(PosApi.Auth.SignInThrottle.Filter);
+        group.MapPost("/passkey", PasskeyAsync).RequireRateLimiting("auth").AddEndpointFilter(PosApi.Auth.SignInThrottle.Filter);
+        group.MapPost("/forgot-password", ForgotPasswordAsync).RequireRateLimiting("auth").AddEndpointFilter(PosApi.Auth.SignInThrottle.Filter);
+        group.MapPost("/reset-password", ResetPasswordAsync).RequireRateLimiting("auth").AddEndpointFilter(PosApi.Auth.SignInThrottle.Filter);
         group.MapPost("/refresh", RefreshAsync).RequireRateLimiting("standard");
         group.MapPost("/logout", LogoutAsync).RequireAuthorization().RequireRateLimiting("standard");
         group.MapGet("/me", MeAsync).RequireAuthorization().RequireRateLimiting("standard");
@@ -784,7 +784,7 @@ public static class AuthEndpoints
 
         return Results.Ok(new UserSummary(
             user.UserId, user.Username, user.NameAr, user.NameEn, user.RoleId,
-            current.Permissions.ToList(), current.BranchIds.ToList()));
+            current.Permissions.Where(k => !k.Contains(':') && !k.StartsWith('#')).ToList(), current.BranchIds.ToList()));
     }
 
     /// <summary>

@@ -25,13 +25,19 @@ public sealed class CurrentUser : ICurrentUser
        return 401 for every signed-in user). */
     private ClaimsPrincipal? _principal => _accessor.HttpContext?.User;
 
+    /* RBAC-01: the live set for this request when the middleware loaded it (role edits and disabled accounts apply
+       within seconds); the token's copy otherwise (devices, super admin). */
     public IReadOnlySet<string> Permissions =>
-        _principal?.FindAll(JwtTokenService.PermissionClaim)
+        _accessor.HttpContext?.Items[LivePermissions.ItemKey] as IReadOnlySet<string>
+        ?? _principal?.FindAll(JwtTokenService.PermissionClaim)
             .Select(c => c.Value).ToHashSet(StringComparer.OrdinalIgnoreCase)
         ?? new HashSet<string>();
 
     public IReadOnlySet<string> BranchIds =>
-        _principal?.FindAll(JwtTokenService.BranchClaim)
+        (_accessor.HttpContext?.Items[LivePermissions.ItemKey] as IReadOnlySet<string>) is { } live && live.Contains(LivePermissions.BranchPrefix + "*loaded")
+            ? live.Where(k => k.StartsWith(LivePermissions.BranchPrefix, StringComparison.Ordinal) && k != LivePermissions.BranchPrefix + "*loaded")
+                  .Select(k => k[LivePermissions.BranchPrefix.Length..]).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : _principal?.FindAll(JwtTokenService.BranchClaim)
             .Select(c => c.Value).ToHashSet(StringComparer.OrdinalIgnoreCase)
         ?? new HashSet<string>();
 
@@ -56,7 +62,7 @@ public sealed class CurrentUser : ICurrentUser
         ?? string.Empty;
 
 
-    public bool Can(string permission) => Permissions.Contains(permission);
+    public bool Can(string permission) => LivePermissions.Grants(Permissions, permission);
 
     /// <summary>
     /// A null branch means the record is not branch-specific and is visible

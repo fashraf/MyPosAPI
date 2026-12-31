@@ -21,20 +21,26 @@ public interface ISqlConnectionFactory
 public sealed class SqlConnectionFactory : ISqlConnectionFactory
 {
     private readonly string _connectionString;
+    private readonly bool _sqlServer;
 
     public SqlConnectionFactory(IConfiguration configuration)
     {
+        _sqlServer = !string.Equals(configuration["Database:Provider"], "postgres", StringComparison.OrdinalIgnoreCase);
         _connectionString = configuration.GetConnectionString("PosMain")
             ?? throw new InvalidOperationException(
                 "Connection string 'PosMain' is missing. Set it in appsettings.json or the environment.");
     }
 
-    public SqlConnection Create() => new(_connectionString);
+    public SqlConnection Create() => _sqlServer ? new(_connectionString) : throw new LegacyRouteUnavailableException();
 
     public async Task<SqlConnection> CreateOpenAsync(CancellationToken ct)
     {
+        if (!_sqlServer) throw new LegacyRouteUnavailableException();
         var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(ct);
         return connection;
     }
 }
+
+/// <summary>An older SQL-Server-only route called on a Postgres server: answered 501 (not available here), never 500.</summary>
+public sealed class LegacyRouteUnavailableException() : Exception("This older endpoint needs SQL Server; this server runs Postgres.");
