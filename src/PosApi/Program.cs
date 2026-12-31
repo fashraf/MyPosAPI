@@ -453,6 +453,7 @@ try
     app.Use(async (context, next) => { await next(); PosApi.Observability.ServerSampler.CountRequest(context.Response.StatusCode); });
     /* API contract version: headers on every response, too-old / too-new clients told before anything runs. */
     app.Use((context, next) => PosApi.Common.ApiContract.Middleware(context, () => next()));
+    app.Use((context, next) => PosApi.Auth.SignInThrottle.Middleware(context, () => next()));   // SEC-MOD-05, before tenant lookup
     app.UseMiddleware<PosApi.Tenancy.TenantResolutionMiddleware>();
 
     /*------------------------------------------------------------- pipeline */
