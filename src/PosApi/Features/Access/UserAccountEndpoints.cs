@@ -20,7 +20,7 @@ public static class UserAccountEndpoints
     public sealed record UpsertBody(
         string? PreviousEmail, string? Email, string? Username, string? NameAr, string? NameEn, string? Phone,
         string RoleId, string? Status, string? Password, List<string>? BranchIds, RoleBody? Role,
-        string? PreviousUsername = null, string? Passkey = null);
+        string? PreviousUsername = null, string? Passkey = null, string? EmployeeNo = null);
 
     /// <summary>The mobile saved now for the person matched by previous email or username (null for a new person).</summary>
     private static async Task<string?> CurrentPhoneAsync(IDb db, string previousEmail, string previousUsername, CancellationToken ct)
@@ -163,11 +163,29 @@ public static class UserAccountEndpoints
                 var (ph, ps) = hasher.Hash(passkey);
                 values["passkey_hash"] = ph; values["passkey_salt"] = ps; values["passkey_failures"] = 0; values["passkey_locked_until_utc"] = null;
             }
+            /* HR-P0-05: an employee number typed on the form is kept (digits, unique in this business) or refused with a
+               reason — never silently replaced by the next number. */
+            var wantedNo = (body.EmployeeNo ?? "").Trim();
+            if (wantedNo.Length > 0)
+            {
+                if (!int.TryParse(wantedNo, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var no) || no <= 0)
+                    return Results.Json(new { code = "bad_employee_no", messageEn = "The employee number must be digits only.", messageAr = "رقم الموظف أرقام فقط.", fieldErrors = new { employeeId = new[] { "Use digits only (up to 9)." } } }, statusCode: 422);
+                if (await q.Query("core.app_user").Where("employee_no", no).When(id is not null, w => w.Where("user_id", "<>", id!.Value)).ExistsAsync(tx))
+                    return Results.Json(new { code = "employee_no_taken", messageEn = "Another person already has this employee number.", messageAr = "رقم الموظف مستخدم لشخص آخر.", fieldErrors = new { employeeId = new[] { "Another person already has this employee number." } } }, statusCode: 409);
+                values["employee_no"] = no;
+            }
             if (id is null)
             {
                 id = await numbers.NextAsync(conn, tx, "user");
                 values["user_id"] = id; values["is_external"] = false; values["base_salary_h"] = 0L; values["created_at_utc"] = now; values["created_by"] = user.Username;
-                values["employee_no"] = (int)await numbers.NextAsync(conn, tx, "employee");
+                if (!values.ContainsKey("employee_no"))
+                {
+                    /* Skip numbers someone typed by hand earlier, so an automatic number never collides with one. */
+                    int next;
+                    do next = (int)await numbers.NextAsync(conn, tx, "employee");
+                    while (await q.Query("core.app_user").Where("employee_no", next).ExistsAsync(tx));
+                    values["employee_no"] = next;
+                }
                 await q.Query("core.app_user").InsertAsync(values, tx);
             }
             else await q.Query("core.app_user").Where("user_id", id.Value).UpdateAsync(values, tx);

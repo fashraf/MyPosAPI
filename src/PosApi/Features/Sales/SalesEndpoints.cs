@@ -34,7 +34,9 @@ public static class SalesEndpoints
 
     public sealed record CommitRequest(JsonObject Sale, string? IdempotencyKey, List<StockMove>? StockMovements);
     public sealed record StockMove(string ItemId, decimal Quantity);
-    public sealed record VoidRequest(string Reason, string? Code, string? VoidedBy, string? ReplacedByInvoice = null);
+    /// <param name="Restock">OPS-P0-02: false = the goods were made, used or not brought back; the void movement is followed by a
+    /// write-off so the shelf count stays down. Null keeps the previous behaviour (restock) for older clients.</param>
+    public sealed record VoidRequest(string Reason, string? Code, string? VoidedBy, string? ReplacedByInvoice = null, bool? Restock = null);
 
     private static async Task<IResult> CommitAsync(CommitRequest body, IDb db, INumberSeries numbers, ICurrentUser user, PosApi.Features.OrderLight.OrderFeed feed, HttpContext http, ZatcaService zatca, LivePermissions live, SigningKeyProvider signing, CancellationToken ct)
     {
@@ -317,6 +319,7 @@ public static class SalesEndpoints
                     zatcaDocId = stamp.DocId;
                     if (document["zatca"] is JsonObject z) { z["cancelNoteNo"] = noteNo; z["cancelNoteQr"] = stamp.Qr; }
                 }
+                if (body.Restock == false) document["voidDisposition"] = "waste";
                 await q.Query("sales.sale").Where("sale_id", saleId).UpdateAsync(new Dictionary<string, object?>
                 {
                     ["status"] = "voided", ["void_reason"] = body.Reason, ["voided_at_utc"] = now, ["voided_by"] = actor, ["void_session_id"] = voidSession,
@@ -325,7 +328,11 @@ public static class SalesEndpoints
                 foreach (object line in await q.Query("sales.sale_line").Where("sale_id", saleId).GetAsync(tx))
                 {
                     var l = RestaurantSessionEndpoints.Row(line);
-                    await StockLedger.MoveAsync(q, tx, Convert.ToInt64(l["item_id"]), Convert.ToDecimal(l["quantity"]), "void", $"INV-{saleId}", body.Reason, actor, now);
+                    var itemId = Convert.ToInt64(l["item_id"]);
+                    var qty = Convert.ToDecimal(l["quantity"]);
+                    await StockLedger.MoveAsync(q, tx, itemId, qty, "void", $"INV-{saleId}", body.Reason, actor, now);
+                    if (body.Restock == false)
+                        await StockLedger.MoveAsync(q, tx, itemId, -qty, "write_off", $"INV-{saleId}", "Cancelled after it was made or handed over — not resaleable", actor, now);
                 }
                 return SaleDoc(RestaurantSessionEndpoints.Row(await q.Query("sales.sale").Where("sale_id", saleId).FirstAsync(tx)));
             }, ct);

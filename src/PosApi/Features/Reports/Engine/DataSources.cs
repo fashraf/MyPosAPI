@@ -225,7 +225,7 @@ public static class DataSources
     ], async c =>
     {
         var branches = await BranchesAsync(c);
-        var sales = (await SalesAsync(c, withDocument: false)).ToDictionary(s => s.SaleId);
+        var sales = (await SalesAsync(c, withDocument: true)).ToDictionary(s => s.SaleId);
         var lines = await InChunksAsync(c, "sales.sale_line", "sale_id", sales.Keys, "sale_id", "line_no", "item_id", "name_ar", "name_en", "quantity", "unit_price_h", "unit_cost_h",
             "discount_h", "line_total_h", "options_text", "details_json");
         /* R2-03 / K-01: a bundle sold with its parts' shares (allocatedH) is reported as its parts — each service or
@@ -322,7 +322,11 @@ public static class DataSources
             var unitCost = H(l, "unit_cost_h") > 0 ? H(l, "unit_cost_h") : item is null ? 0 : H(item, "cost_h");
             long? cost = unitCost > 0 ? (long)Math.Round(unitCost * qty, MidpointRounding.AwayFromZero) : null;
             var (net, vat) = shares.GetValueOrDefault((H(l, "sale_id"), H(l, "line_no")));
-            row["served_by"] = s.ServedBy ?? "";
+            /* HR-P0-04: the line's own provider when one was picked for it, else the order's. */
+            string? lineProvider = null;
+            if (S(l, "details_json") is { Length: > 0 } dj && dj.Contains("servedByName", StringComparison.Ordinal))
+                try { lineProvider = JsonNode.Parse(dj)?["servedByName"]?.ToString(); } catch (JsonException) { }
+            row["served_by"] = string.IsNullOrWhiteSpace(lineProvider) ? s.ServedBy ?? "" : lineProvider;
             row["item"] = (c.Lang == "ar" ? S(l, "name_ar") : S(l, "name_en")) ?? S(l, "name_en") ?? "";
             row["kind"] = Kind(c, item is null ? null : S(item, "kind"));
             row["category"] = item is not null && item["category_id"] is not null ? cats.GetValueOrDefault(H(item, "category_id"), Uncategorized(c)) : Uncategorized(c);
@@ -494,7 +498,13 @@ public static class DataSources
         T("employee", "Employee", "الموظف"), T("employee_no", "Employee no.", "الرقم الوظيفي"), T("username", "Username", "اسم المستخدم"), T("role", "Role", "الدور"),
         T("status", "Status", "الحالة"), DT("last_login", "Last sign-in", "آخر دخول"), N("orders", "Orders taken", "الطلبات المسجلة"),
         M("sales", "Sales taken", "المبيعات المسجلة"), RM("avg_ticket", "Average order", "متوسط الطلب", "sales", "orders"), M("discounts", "Discounts given", "الخصومات الممنوحة"),
-        N("voids", "Voided orders", "الطلبات الملغاة"), N("served", "Orders served", "الطلبات المقدَّمة"), M("served_sales", "Sales served", "مبيعات الخدمة"),
+        N("voids", "Voided orders", "الطلبات الملغاة"), N("served", "Orders with their services", "الطلبات التي قدّم فيها خدمات"),
+        /* HR-P1-07: services only, per line (who performed each line), so a product in the same order is not counted as
+           service work, and two providers on one order each get their own line. Returns come off by the original line. */
+        N("service_units", "Services performed (units)", "الخدمات المقدّمة (وحدات)"), N("returned_units", "Services returned (units)", "الخدمات المرتجعة (وحدات)"),
+        N("net_units", "Net services (units)", "صافي الخدمات (وحدات)"),
+        M("served_sales", "Service sales (incl. VAT)", "مبيعات الخدمات (شامل الضريبة)"), M("returned_sales", "Service returns", "مرتجعات الخدمات"),
+        M("net_served_sales", "Net service sales", "صافي مبيعات الخدمات"),
     ], async c =>
     {
         var users = (await c.Q.Query("core.app_user").Select("user_id", "username", "name_en", "name_ar", "role_id", "employee_no", "status", "last_login_at_utc")
@@ -502,6 +512,48 @@ public static class DataSources
         var roles = (await c.Q.Query("core.role").GetAsync(cancellationToken: c.Ct)).Cast<IDictionary<string, object?>>()
             .ToDictionary(r => S(r, "role_id") ?? "", r => (c.Lang == "ar" ? S(r, "name_ar") : S(r, "name_en")) ?? S(r, "name_en") ?? S(r, "role_id") ?? "");
         var sales = await SalesAsync(c, withDocument: true);
+        /* Service lines with their provider (the line's own, else the order's) and what came back of each. */
+        var live = sales.Where(s => s.Status != "voided").ToDictionary(s => s.SaleId);
+        var lineRows = await InChunksAsync(c, "sales.sale_line", "sale_id", live.Keys, "sale_id", "item_id", "quantity", "line_total_h", "details_json");
+        var kinds = (await InChunksAsync(c, "core.catalog_item", "item_id", lineRows.Where(l => l["item_id"] is not null).Select(l => H(l, "item_id")), "item_id", "kind"))
+            .ToDictionary(r => H(r, "item_id"), r => S(r, "kind"));
+        var returned = new Dictionary<(long, string), (decimal Qty, long Amount)>();
+        foreach (var n in await InChunksAsync(c, "sales.credit_note", "sale_id", live.Keys, "sale_id", "document_json"))
+        {
+            if (S(n, "document_json") is not { Length: > 0 } json) continue;
+            try
+            {
+                if (JsonNode.Parse(json)?["lines"] is not JsonArray nl) continue;
+                foreach (var x in nl.OfType<JsonObject>())
+                {
+                    var lid = x["saleLineId"]?.ToString(); if (string.IsNullOrEmpty(lid)) continue;
+                    var qty = x["quantity"] is JsonValue qv && qv.TryGetValue<decimal>(out var q) ? q : 0m;
+                    var unit = x["unitPriceH"] is JsonValue uv && uv.TryGetValue<decimal>(out var u) ? u : 0m;
+                    var key = (H(n, "sale_id"), lid);
+                    var cur = returned.GetValueOrDefault(key);
+                    returned[key] = (cur.Qty + qty, cur.Amount + (long)Math.Round(unit * qty, MidpointRounding.AwayFromZero));
+                }
+            }
+            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException) { }
+        }
+        var service = new List<(long SaleId, string? Provider, decimal Qty, long Total, decimal RetQty, long RetAmount)>();
+        foreach (var l in lineRows)
+        {
+            var sale = live[H(l, "sale_id")];
+            string? lineId = null, lineProvider = null; bool bundle = false;
+            if (S(l, "details_json") is { Length: > 0 } dj)
+                try
+                {
+                    var d = JsonNode.Parse(dj);
+                    lineId = d?["id"]?.ToString(); lineProvider = d?["servedByName"]?.ToString();
+                    bundle = d?["components"] is JsonArray ca && ca.Count > 0;
+                }
+                catch (JsonException) { }
+            var kind = l["item_id"] is null ? null : kinds.GetValueOrDefault(H(l, "item_id"));
+            if (kind != "service" && !bundle) continue;
+            var ret = lineId is null ? default : returned.GetValueOrDefault((sale.SaleId, lineId));
+            service.Add((sale.SaleId, string.IsNullOrWhiteSpace(lineProvider) ? sale.ServedBy : lineProvider, Dec(l, "quantity"), H(l, "line_total_h"), ret.Qty, ret.Amount));
+        }
         var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var u in users) foreach (var n in new[] { S(u, "name_en"), S(u, "name_ar"), S(u, "username") }) if (!string.IsNullOrWhiteSpace(n)) known.Add(n!);
         var rows = users.Select(u =>
@@ -510,7 +562,7 @@ public static class DataSources
             var names = new[] { S(u, "name_en"), S(u, "name_ar"), S(u, "username") }.Where(n => !string.IsNullOrWhiteSpace(n)).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var taken = sales.Where(s => s.CashierId == id || (s.CashierId is null && names.Contains(s.Cashier))).ToList();
             var ok = taken.Where(s => s.Status != "voided").ToList();
-            var served = sales.Where(s => s.Status != "voided" && s.ServedBy is not null && names.Contains(s.ServedBy)).ToList();
+            var mine = service.Where(x => x.Provider is not null && names.Contains(x.Provider)).ToList();
             return new Dictionary<string, object?>
             {
                 ["employee"] = (c.Lang == "ar" ? S(u, "name_ar") : S(u, "name_en")) ?? S(u, "name_en") ?? S(u, "username") ?? "",
@@ -518,19 +570,37 @@ public static class DataSources
                 ["role"] = roles.GetValueOrDefault(S(u, "role_id") ?? "", S(u, "role_id") ?? ""), ["status"] = Status(c, S(u, "status")),
                 ["last_login"] = U(u, "last_login_at_utc") is { } l ? Local(l) : null, ["orders"] = (decimal)ok.Count, ["sales"] = ok.Sum(s => s.Total),
                 ["avg_ticket"] = ok.Count > 0 ? Share(ok.Sum(s => s.Total), 1, ok.Count) : null, ["discounts"] = ok.Sum(s => s.Discount),
-                ["voids"] = (decimal)taken.Count(s => s.Status == "voided"), ["served"] = (decimal)served.Count, ["served_sales"] = served.Sum(s => s.Total),
+                ["voids"] = (decimal)taken.Count(s => s.Status == "voided"), ["served"] = (decimal)mine.Select(x => x.SaleId).Distinct().Count(),
+                ["service_units"] = mine.Sum(x => x.Qty), ["returned_units"] = mine.Sum(x => x.RetQty), ["net_units"] = mine.Sum(x => x.Qty - x.RetQty),
+                ["served_sales"] = mine.Sum(x => x.Total), ["returned_sales"] = mine.Sum(x => x.RetAmount), ["net_served_sales"] = mine.Sum(x => x.Total - x.RetAmount),
             };
         }).ToList();
         /* NREP-04: orders nobody was recorded as serving (or served by a name that is no longer a user) are shown as their
            own line, so service performance adds up to all sales (8 + 9 = 17 orders, 170 + 225 = 395.00) instead of
            silently dropping them. Cashier (who took the payment) and provider (who did the work) stay separate. */
-        var unassigned = sales.Where(s => s.Status != "voided" && (string.IsNullOrWhiteSpace(s.ServedBy) || !known.Contains(s.ServedBy!))).ToList();
+        /* HR-P0-04 / HR-P1-07: a provider who is not a user account (staff without sign-in, or someone since removed) gets a
+           row under their own name — folding them into "Unassigned" hid exactly the people the report is for. */
+        foreach (var g in service.Where(x => !string.IsNullOrWhiteSpace(x.Provider) && !known.Contains(x.Provider!)).GroupBy(x => x.Provider!.Trim(), StringComparer.OrdinalIgnoreCase))
+        {
+            var staff = g.ToList();
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["employee"] = g.Key, ["employee_no"] = "", ["username"] = "", ["role"] = c.Lang == "ar" ? "موظف بدون دخول" : "Staff (no sign-in)", ["status"] = "", ["last_login"] = null,
+                ["orders"] = 0m, ["sales"] = 0L, ["avg_ticket"] = null, ["discounts"] = 0L, ["voids"] = 0m,
+                ["served"] = (decimal)staff.Select(x => x.SaleId).Distinct().Count(),
+                ["service_units"] = staff.Sum(x => x.Qty), ["returned_units"] = staff.Sum(x => x.RetQty), ["net_units"] = staff.Sum(x => x.Qty - x.RetQty),
+                ["served_sales"] = staff.Sum(x => x.Total), ["returned_sales"] = staff.Sum(x => x.RetAmount), ["net_served_sales"] = staff.Sum(x => x.Total - x.RetAmount),
+            });
+        }
+        var unassigned = service.Where(x => string.IsNullOrWhiteSpace(x.Provider)).ToList();
         if (unassigned.Count > 0)
             rows.Add(new Dictionary<string, object?>
             {
                 ["employee"] = Unassigned(c), ["employee_no"] = "", ["username"] = "", ["role"] = "", ["status"] = "", ["last_login"] = null,
                 ["orders"] = 0m, ["sales"] = 0L, ["avg_ticket"] = null, ["discounts"] = 0L, ["voids"] = 0m,
-                ["served"] = (decimal)unassigned.Count, ["served_sales"] = unassigned.Sum(s => s.Total),
+                ["served"] = (decimal)unassigned.Select(x => x.SaleId).Distinct().Count(),
+                ["service_units"] = unassigned.Sum(x => x.Qty), ["returned_units"] = unassigned.Sum(x => x.RetQty), ["net_units"] = unassigned.Sum(x => x.Qty - x.RetQty),
+                ["served_sales"] = unassigned.Sum(x => x.Total), ["returned_sales"] = unassigned.Sum(x => x.RetAmount), ["net_served_sales"] = unassigned.Sum(x => x.Total - x.RetAmount),
             });
         return rows;
     });

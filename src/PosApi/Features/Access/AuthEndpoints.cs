@@ -170,7 +170,7 @@ public static class AuthEndpoints
         var payload = System.Text.Json.JsonSerializer.Serialize(new
         {
             ownerName = $"{request.Owner.FirstName} {request.Owner.LastName}".Trim(), nameEn = request.Business.NameEn.Trim(), nameAr = request.Business.NameAr.Trim(),
-            businessType = request.Business.BusinessType, category = request.Business.BusinessCategory, city = request.Business.City, cr, vat,
+            businessType = BusinessTypes.Canonical(request.Business.BusinessType), category = request.Business.BusinessCategory, city = request.Business.City, cr, vat,
         });
         var origin = Origin(http);
         await q.Query("control.signup_request").InsertAsync(new Dictionary<string, object?>

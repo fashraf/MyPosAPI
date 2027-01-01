@@ -112,8 +112,8 @@ public static class GenericReports
             "Orders and sales each employee took at the till.", "الطلبات والمبيعات التي سجلها كل موظف.", "Employee, role, orders, sales, average order, discounts, voids.", "الموظف، الدور، الطلبات، المبيعات، المتوسط، الخصومات، الإلغاءات.",
             new("employees", [C("employee"), C("role"), C("orders"), C("sales"), C("avg_ticket"), C("discounts"), C("voids")], Op("orders", "gt", 0), null, [Desc("sales")]), ["role"]),
         new("employees_served", "employees", "Service performance (served by)", "أداء الخدمة",
-            "Who did the work (not who took the payment), for barbers, salons and commission. Orders with no provider are shown as Unassigned, so the total matches all sales.", "من قدّم الخدمة (لا من استلم الدفع) للحلاقين والصالونات والعمولات. الطلبات بدون مقدّم تظهر كـ\"غير محدد\" ليطابق الإجمالي كل المبيعات.", "Employee, orders served, sales served.", "الموظف، الطلبات المقدَّمة، مبيعات الخدمة.",
-            new("employees", [C("employee"), C("served"), C("served_sales")], Op("served", "gt", 0), null, [Desc("served_sales")]), []),
+            "Who did the work (not who took the payment), for barbers, salons and commission. Only service lines count (products are not services), by who did each line, net of returns. Services with no provider are shown as Unassigned.", "من قدّم الخدمة (لا من استلم الدفع) للحلاقين والصالونات والعمولات. تُحسب بنود الخدمات فقط (المنتجات ليست خدمات) حسب من قدّم كل بند وبعد المرتجعات. الخدمات بدون مقدّم تظهر كـ\"غير محدد\".", "Employee, orders, services performed / returned / net (units and SAR).", "الموظف، الطلبات، الخدمات المقدّمة / المرتجعة / الصافي (وحدات وريال).",
+            new("employees", [C("employee"), C("served"), C("service_units"), C("returned_units"), C("net_units"), C("served_sales"), C("returned_sales"), C("net_served_sales")], Op("service_units", "gt", 0), null, [Desc("net_served_sales")]), []),
 
         new("branch_performance", "branches", "Branch performance", "أداء الفروع",
             "Branches side by side: orders, sales, refunds, net.", "الفروع جنباً إلى جنب: الطلبات، المبيعات، المرتجعات، الصافي.",

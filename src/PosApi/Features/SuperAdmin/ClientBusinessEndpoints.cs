@@ -81,7 +81,7 @@ public static class ClientBusinessEndpoints
         }
         string? T(string col) => tenant.TryGetValue(col, out var x) ? S(x as string) : null;
         v["nameEn"] ??= T("name"); v["nameAr"] ??= T("name_ar"); v["vatNumber"] ??= T("vat_number"); v["crNumber"] ??= T("cr_number"); v["city"] ??= T("city");
-        v["contactName"] = T("contact_name"); v["contactEmail"] = T("contact_email"); v["contactPhone"] = T("contact_phone"); v["businessType"] = T("business_type");
+        v["contactName"] = T("contact_name"); v["contactEmail"] = T("contact_email"); v["contactPhone"] = T("contact_phone"); v["businessType"] = PosApi.Features.Access.BusinessTypes.Canonical(T("business_type") as string);
         var updated = tenant.TryGetValue("updated_at_utc", out var u) && u is DateTime d ? d.Ticks : 0;
         return (v, string.Join(".", rev, updated), storeJson, rev);
     }
@@ -200,7 +200,7 @@ public static class ClientBusinessEndpoints
                 {
                     ["name"] = next["nameEn"] ?? next["nameAr"], ["name_ar"] = next["nameAr"], ["vat_number"] = next["vatNumber"], ["cr_number"] = next["crNumber"],
                     ["city"] = next["city"], ["contact_name"] = next["contactName"], ["contact_email"] = next["contactEmail"], ["contact_phone"] = next["contactPhone"],
-                    ["business_type"] = next["businessType"], ["updated_at_utc"] = now,
+                    ["business_type"] = PosApi.Features.Access.BusinessTypes.Canonical(next["businessType"] as string), ["updated_at_utc"] = now,
                 }, cancellationToken: ct);
             control.Forget();
 

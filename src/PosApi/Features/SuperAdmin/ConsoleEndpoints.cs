@@ -65,7 +65,7 @@ public static class ConsoleEndpoints
             var rows = (await control.Query(c).Query("control.type_menu").GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>();
             return Results.Ok(rows.Select(r => new
             {
-                businessType = (string)r["business_type"]!,
+                businessType = PosApi.Features.Access.BusinessTypes.Canonical(r["business_type"] as string) ?? "",
                 menu = JsonNode.Parse((string)r["menu_json"]!),
                 checkout = r.TryGetValue("checkout_json", out var cj) && cj is string cjs ? JsonNode.Parse(cjs) : null,
                 updatedAtUtc = r["updated_at_utc"],
@@ -74,7 +74,7 @@ public static class ConsoleEndpoints
         });
         g.MapPost("/type-menu", async (TypeMenuBody body, ControlStore control, ICurrentUser u, HttpContext h, CancellationToken ct) =>
         {
-            var type = body.BusinessType?.Trim().ToLowerInvariant();
+            var type = PosApi.Features.Access.BusinessTypes.Canonical(body.BusinessType);
             if (type is null || !PosApi.Features.Access.BusinessEndpoints.MenuTypes.Contains(type))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["businessType"] = ["Unknown business type."] });
             var clean = new JsonObject();
@@ -585,7 +585,7 @@ public static class ConsoleEndpoints
         {
             await control.Query(c).Query("control.tenant").Where("tenant_id", id).UpdateAsync(new Dictionary<string, object?>
             {
-                ["name_ar"] = S("companyNameAr") is { Length: > 0 } ar ? ar : name, ["business_type"] = S("businessType") is { Length: > 0 } bt ? bt : S("industry"),
+                ["name_ar"] = S("companyNameAr") is { Length: > 0 } ar ? ar : name, ["business_type"] = PosApi.Features.Access.BusinessTypes.Canonical(S("businessType") is { Length: > 0 } bt ? bt : S("industry")),
                 ["city"] = S("city"), ["plan_code"] = trial ? trialPlan : plan, ["billing_cycle"] = cycle, ["is_trial"] = trial, ["trial_days"] = trial ? trialDays : null,
                 ["subscription_starts"] = starts, ["subscription_ends"] = ends, ["mrr_h"] = trial ? 0 : await PlanPrice(control, plan, cycle, ct),
                 ["poc_username"] = S("adminUsername"), ["poc_role"] = "Owner", ["payment_methods"] = methods,
