@@ -67,7 +67,7 @@ public sealed class ReportService(IDb db, IAuditWriter audit, IServiceProvider s
         try
         {
             await using var c = await control.OpenAsync(ct);
-            var type = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id).Select("business_type").FirstOrDefaultAsync<string?>(cancellationToken: ct))?.Trim().ToLowerInvariant();
+            var type = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id).Select("business_type").FirstOrDefaultAsync<string?>(cancellationToken: ct)) is var rawType ? PosApi.Features.Access.BusinessTypes.Canonical(rawType) : null;
             if (type is null) return true;
             var row = (await control.Query(c).Query("control.type_menu").Where("business_type", type).GetAsync(cancellationToken: ct)).Cast<IDictionary<string, object?>>().FirstOrDefault();
             if (row is not null && row.TryGetValue("checkout_json", out var cj) && cj is string json && JsonNode.Parse(json)?["orderTypes"] is JsonArray arr) return arr.Count > 0;

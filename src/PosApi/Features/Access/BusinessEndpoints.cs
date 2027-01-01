@@ -99,7 +99,7 @@ public static class BusinessEndpoints
             var tenant = PosApi.Tenancy.TenantContext.Current;
             if (tenant is null) return Results.Ok(new { businessType = (string?)null, typeMenu = (JsonNode?)null });
             await using var c = await control.OpenAsync(ct);
-            var type = (await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id).Select("business_type").FirstOrDefaultAsync<string?>(cancellationToken: ct))?.Trim().ToLowerInvariant();
+            var type = BusinessTypes.Canonical(await control.Query(c).Query("control.tenant").Where("tenant_id", tenant.Id).Select("business_type").FirstOrDefaultAsync<string?>(cancellationToken: ct));
             var row = type is null ? null : (await control.Query(c).Query("control.type_menu").Where("business_type", type).GetAsync(cancellationToken: ct))
                 .Cast<IDictionary<string, object?>>().FirstOrDefault();
             var json = row?["menu_json"] as string;
@@ -125,7 +125,7 @@ public static class BusinessEndpoints
             {
                 plan = r?["plan_code"] as string,
                 /* What the business is (restaurant, laundry, barber…): the tour and Help speak to it. */
-                businessType = (r?["business_type"] as string)?.Trim().ToLowerInvariant(),
+                businessType = BusinessTypes.Canonical(r?["business_type"] as string),
                 isTrial = r?["is_trial"] is true,
                 trialDays = r?["trial_days"] is null ? (int?)null : Convert.ToInt32(r["trial_days"]),
                 startsUtc = D(r?["subscription_starts"]),

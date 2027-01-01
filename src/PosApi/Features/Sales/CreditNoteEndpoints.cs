@@ -155,12 +155,19 @@ public static class CreditNoteEndpoints
                     ["document_json"] = doc.ToJsonString(), ["issued_at_utc"] = now,
                 }, tx);
 
-                /* Returned goods go back on the shelf (items that track stock). */
+                /* Returned goods go back on the shelf (items that track stock) — except what cannot be sold again.
+                   OPS-P0-02: a damaged item was refunded but never became saleable: it comes back in and is written off
+                   in the same step (both movements kept, so the history shows it), never silently added to stock. The
+                   till may also say per line ("disposition": restock | write_off). */
                 foreach (var line in lines.OfType<JsonObject>())
                 {
                     var s = sold[TenantSeeder.S(line, "saleLineId")!];
                     if (!long.TryParse(TenantSeeder.S(s, "itemId"), out var itemId)) continue;
-                    await PosApi.Features.Catalog.StockLedger.MoveAsync(q, tx, itemId, Dec(line, "quantity"), "return", null, null, null, now);
+                    var qty = Dec(line, "quantity");
+                    var disposition = TenantSeeder.S(line, "disposition") ?? (reason == "damaged" ? "write_off" : "restock");
+                    await PosApi.Features.Catalog.StockLedger.MoveAsync(q, tx, itemId, qty, "return", $"CN-{noteNo}", null, null, now);
+                    if (disposition == "write_off")
+                        await PosApi.Features.Catalog.StockLedger.MoveAsync(q, tx, itemId, -qty, "write_off", $"CN-{noteNo}", "Returned damaged — not resaleable", null, now);
                 }
 
                 foreach (var line in lines.OfType<JsonObject>())
