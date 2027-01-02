@@ -37,7 +37,7 @@ public static class CatalogEndpoints
         IDb db, string? search, string? categoryId, string? kind, bool? activeOnly,
         int page = 1, int pageSize = 25, CancellationToken ct = default)
     {
-        var paging = new PageQuery { Page = page <= 0 ? 1 : page, PageSize = Math.Clamp(pageSize, 1, 2000) };
+        var paging = new PageQuery { Page = page <= 0 ? 1 : page, MaxPageSize = 2000, PageSize = Math.Clamp(pageSize, 1, 2000) };
         await using var conn = await db.OpenAsync(ct);
         var q = db.Query(conn);
 

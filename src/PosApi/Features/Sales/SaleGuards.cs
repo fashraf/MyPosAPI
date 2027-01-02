@@ -147,6 +147,15 @@ public static class SaleGuards
     /// <summary>Checks a sale before anything is written. Null = fine.</summary>
     public static async Task<IResult?> CheckAsync(JsonObject sale, List<JsonObject> lines, IDb db, ICurrentUser user, LivePermissions live, SigningKeyProvider keys, HttpContext http, CancellationToken ct)
     {
+        /* R-05: a delivery our own driver takes needs someone to call and somewhere to go. Only when the till says so
+           (older tills send no delivery block and are unchanged; a delivery app handles its own destination). */
+        if (sale["orderType"]?.ToString() == "delivery" && sale["delivery"] is JsonObject delivery && delivery["by"]?.ToString() == "own")
+        {
+            var phoneDigits = new string((delivery["phone"]?.ToString() ?? "").Where(char.IsDigit).ToArray());
+            if (phoneDigits.Length < 7 || (delivery["address"]?.ToString() ?? "").Trim().Length < 5)
+                return Err(422, "delivery_contact_required", "Delivery by our driver needs the customer's phone and address.", "التوصيل بسائقنا يتطلب هاتف العميل وعنوانه.");
+        }
+
         var mine = await live.ForAsync(http.RequestServices, user.UserId, ct) ?? new HashSet<string>(user.Permissions, StringComparer.OrdinalIgnoreCase);
         var offline = sale["offlineAt"] is not null;
         var discount = Num(sale["discountH"]);
