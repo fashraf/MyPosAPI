@@ -45,6 +45,10 @@ public static class RestaurantSessionEndpoints
         g.MapGet("/{id:long}/closing-preview", PreviewAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.reconcile"));
         g.MapPost("/open", OpenAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.open"));
         g.MapPost("/{id:long}/cash-movements", AddMovementAsync).RequireAuthorization(PermissionPolicy.For("restaurant.cash_movement.create"));
+        /* R-06 / R-10: cash a customer pays on account (or is paid back from their credit) at the till goes through the
+           drawer of the open day, once per receipt — whoever may take that payment can record it, without needing the
+           general cash-movement permission. */
+        g.MapPost("/{id:long}/customer-cash", CustomerCashAsync).RequireAuthorization(PermissionPolicy.Any("customers.credit", "pos.create_sale", "restaurant.cash_movement.create"));
         g.MapPost("/{id:long}/close", CloseAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.close"));
         g.MapPost("/{id:long}/reopen", ReopenAsync).RequireAuthorization(PermissionPolicy.For("restaurant.session.reopen"));
     }
@@ -208,6 +212,45 @@ public static class RestaurantSessionEndpoints
             return MovementDoc(Row(await q.Query("sales.session_movement").Where("movement_id", mid).FirstAsync(tx)));
         }, ct);
 
+        return result switch
+        {
+            null => NotFound(),
+            "closed" => Error(409, "session_closed", "This day is already closed.", "تم إغلاق هذا اليوم بالفعل."),
+            _ => Results.Ok(result),
+        };
+    }
+
+    public sealed record CustomerCashRequest(string Receipt, long AmountH, string Direction, string? Customer, string? CreatedBy);
+
+    private static async Task<IResult> CustomerCashAsync(long id, CustomerCashRequest body, IDb db, INumberSeries numbers, ICurrentUser user, CancellationToken ct)
+    {
+        if (body.AmountH <= 0) return Error(422, "bad_amount", "Enter an amount above zero.", "أدخل مبلغًا أكبر من صفر.");
+        if (string.IsNullOrWhiteSpace(body.Receipt) || body.Receipt.Length > 40) return Error(422, "receipt_required", "The receipt number is required.", "رقم الإيصال مطلوب.");
+        var outgoing = body.Direction == "out";
+        var type = outgoing ? "withdrawal" : "addition";
+        var description = outgoing ? $"Customer credit refunded — receipt {body.Receipt.Trim()}" : $"Customer collection — receipt {body.Receipt.Trim()}";
+        if (!string.IsNullOrWhiteSpace(body.Customer)) description += $" ({body.Customer!.Trim()[..Math.Min(60, body.Customer!.Trim().Length)]})";
+        var actor = string.IsNullOrWhiteSpace(body.CreatedBy) ? user.Username : body.CreatedBy!;
+        var now = DateTime.UtcNow;
+        var result = await db.InTransactionAsync<object?>(async (conn, tx) =>
+        {
+            var q = db.Query(conn);
+            var s = await q.Query("sales.restaurant_session").Where("session_id", id).FirstOrDefaultAsync(tx);
+            if (s is null) return null;
+            if ((string)((IDictionary<string, object?>)s)["status"]! != "open") return "closed";
+            /* Once per receipt: a retry (or a second device) never adds the same cash twice. */
+            var prefix = description.Split(" (")[0];
+            var existing = await q.Query("sales.session_movement").Where("session_id", id).WhereStarts("description", prefix).FirstOrDefaultAsync(tx);
+            if (existing is not null) return MovementDoc(Row(existing));
+            var mid = await numbers.NextAsync(conn, tx, "session_movement");
+            await q.Query("sales.session_movement").InsertAsync(new Dictionary<string, object?>
+            {
+                ["movement_id"] = mid, ["session_id"] = id, ["movement_type"] = type, ["amount_h"] = body.AmountH,
+                ["description"] = description, ["user_name"] = actor, ["created_at_utc"] = now,
+            }, tx);
+            await Audit(q, tx, numbers, conn, id, "cash_movement", $"{type}: SAR {body.AmountH / 100m:0.00} — {description}", null, body.AmountH.ToString(), actor, now);
+            return MovementDoc(Row(await q.Query("sales.session_movement").Where("movement_id", mid).FirstAsync(tx)));
+        }, ct);
         return result switch
         {
             null => NotFound(),

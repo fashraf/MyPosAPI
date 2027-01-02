@@ -238,7 +238,7 @@ public static class SalesEndpoints
         IDb db, ICurrentUser user, string? branchId, string? sessionId, string? search, DateOnly? from, DateOnly? to,
         int page = 1, int pageSize = 25, CancellationToken ct = default)
     {
-        var paging = new PageQuery { Page = page <= 0 ? 1 : page, PageSize = Math.Clamp(pageSize, 1, 2000) };
+        var paging = new PageQuery { Page = page <= 0 ? 1 : page, MaxPageSize = 2000, PageSize = Math.Clamp(pageSize, 1, 2000) };
         await using var conn = await db.OpenAsync(ct);
         SqlKata.Query Base()
         {

@@ -43,11 +43,18 @@ public sealed record PagedResult<T>
 
 public sealed record PageQuery
 {
-    private const int MaxPageSize = 200;
+    private const int DefaultMaxPageSize = 200;
 
     public int Page { get; init; } = 1;
 
-    private readonly int _pageSize = 25;
+    private readonly int _requested = 25;
+
+    /// <summary>
+    /// The largest page this list allows (200 unless the endpoint says otherwise). Sales and catalog allow 2000 so a
+    /// device can load a busy day in one request; before, this record silently cut those to 200 and the devices
+    /// believed they had everything.
+    /// </summary>
+    public int MaxPageSize { get; init; } = DefaultMaxPageSize;
 
     /// <summary>
     /// Capped. An unbounded page size lets one request pull the whole table and
@@ -55,13 +62,8 @@ public sealed record PageQuery
     /// </summary>
     public int PageSize
     {
-        get => _pageSize;
-        init => _pageSize = value switch
-        {
-            < 1 => 25,
-            > MaxPageSize => MaxPageSize,
-            _ => value
-        };
+        get => _requested < 1 ? 25 : Math.Min(_requested, Math.Max(1, MaxPageSize));
+        init => _requested = value;
     }
 
     public int Offset => (Math.Max(1, Page) - 1) * PageSize;
